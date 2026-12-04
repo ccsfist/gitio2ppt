@@ -454,7 +454,7 @@ def set_bullet_xml(paragraph, level: int = 0):
     buChar = pPr.find(qn("a:buChar"))
     if buChar is None:
         buChar = etree.SubElement(pPr, qn("a:buChar"))
-    buChar.set("char", "•" if level == 0 else "▪")
+    buChar.set("char", "â¢" if level == 0 else "âª")
 
 
 def estimate_text_height_in(
@@ -699,7 +699,7 @@ def parse_markdown_sections(md_text: str, fallback_title: str = "Workshop Slide"
     cleaned = re.sub(r"<p[^>]*>", "\n", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"</p>", "\n", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"<iframe[^>]*>.*?</iframe>", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
-    cleaned = re.sub(r"^\s*Loading live results(?:…|\.\.\.)\s*$", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"^\s*Loading live results(?:âŠ|\.\.\.)\s*$", "", cleaned, flags=re.MULTILINE)
 
     lines = cleaned.splitlines()
     page_title = fallback_title
@@ -1530,7 +1530,7 @@ def render_html_deck(html_slides: List[Dict], site_name: str, output_html_path: 
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{html.escape(site_name)} — Interactive Presentation</title>
+<title>{html.escape(site_name)} â Interactive Presentation</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Open+Sans:ital,wght@0,400;0,600;0,700;1,400&display=swap" rel="stylesheet">
@@ -2056,7 +2056,12 @@ def main():
         description="Convert a GitHub.io / MkDocs Markdown ZIP into a PowerPoint deck and matching live HTML presentation."
     )
     parser.add_argument("zip_file", help="Path to the GitHub.io / MkDocs .zip file (e.g., hoopavalley.zip)")
-    parser.add_argument("-o", "--output", default="HoopaValley_Workshop.pptx", help="Output .pptx path")
+    parser.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        help="Output .pptx path (defaults to the input zip filename prefix with .pptx extension)",
+    )
     parser.add_argument(
         "--html",
         default=None,
@@ -2091,9 +2096,10 @@ def main():
         help="Capture fresh screenshots of embedded Streamlit iframes for the PPTX via Playwright",
     )
     args = parser.parse_args()
+    output_pptx = args.output if args.output else f"{Path(args.zip_file).stem}.pptx"
     convert_zip_to_pptx_and_html(
         args.zip_file,
-        args.output,
+        output_pptx,
         args.html,
         args.template,
         args.capture_live,
@@ -2105,3 +2111,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
