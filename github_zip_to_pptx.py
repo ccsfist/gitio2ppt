@@ -11,7 +11,7 @@ Convert a GitHub.io / MkDocs Markdown ZIP archive into:
      LIVE interactive Streamlit iframes on the results slides.
 
 Usage:
-    python github_zip_to_pptx.py hoopavalley.zip -o HoopaValley_Workshop.pptx \
+    python github_zip_to_pptx_2.py hoopavalley.zip -o HoopaValley_Workshop.pptx \
         --template "Scenario Course_NTICCReno_October 2026.pptx"
 """
 
@@ -454,7 +454,7 @@ def set_bullet_xml(paragraph, level: int = 0):
     buChar = pPr.find(qn("a:buChar"))
     if buChar is None:
         buChar = etree.SubElement(pPr, qn("a:buChar"))
-    buChar.set("char", "â¢" if level == 0 else "âª")
+    buChar.set("char", "•" if level == 0 else "▪")
 
 
 def estimate_text_height_in(
@@ -699,7 +699,7 @@ def parse_markdown_sections(md_text: str, fallback_title: str = "Workshop Slide"
     cleaned = re.sub(r"<p[^>]*>", "\n", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"</p>", "\n", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"<iframe[^>]*>.*?</iframe>", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
-    cleaned = re.sub(r"^\s*Loading live results(?:âŠ|\.\.\.)\s*$", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"^\s*Loading live results(?:…|\.\.\.)\s*$", "", cleaned, flags=re.MULTILINE)
 
     lines = cleaned.splitlines()
     page_title = fallback_title
@@ -1393,8 +1393,9 @@ def render_html_deck(html_slides: List[Dict], site_name: str, output_html_path: 
     total = len(html_slides)
     rendered_cards: List[str] = []
     default_scale = body_font_pt / 12.5
-    body_vw = round(1.22 * default_scale, 3)
-    body_max_rem = round(1.04 * default_scale, 3)
+    # Calibrated to match PowerPoint's ~75% vertical canvas fill on 16:9 screens
+    body_vw = round(2.05 * default_scale, 3)
+    body_max_rem = round(1.55 * default_scale, 3)
 
     for idx, s in enumerate(html_slides):
         active_cls = " active" if idx == 0 else ""
@@ -1530,7 +1531,7 @@ def render_html_deck(html_slides: List[Dict], site_name: str, output_html_path: 
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{html.escape(site_name)} â Interactive Presentation</title>
+<title>{html.escape(site_name)} — Interactive Presentation</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Open+Sans:ital,wght@0,400;0,600;0,700;1,400&display=swap" rel="stylesheet">
@@ -1610,7 +1611,7 @@ def render_html_deck(html_slides: List[Dict], site_name: str, output_html_path: 
   }}
   .slide {{
     position: relative;
-    width: min(94vw, 1200px);
+    width: min(94vw, 1360px);
     aspect-ratio: 16 / 9;
     background: #ffffff;
     box-shadow: 0 18px 45px rgba(0, 0, 0, 0.45);
@@ -1637,7 +1638,7 @@ def render_html_deck(html_slides: List[Dict], site_name: str, output_html_path: 
     position: absolute; left: 5.5%; top: 2.2%; right: 11%; height: 12%;
     display: flex; align-items: center;
     color: #ffffff;
-    font-size: clamp(1.05rem, 2.05vw, 1.65rem);
+    font-size: clamp(1.15rem, 2.25vw, 1.80rem);
     font-weight: 400;
     line-height: 1.2;
   }}
@@ -1664,25 +1665,26 @@ def render_html_deck(html_slides: List[Dict], site_name: str, output_html_path: 
   .cover-text {{ flex: 1; text-align: center; padding: 0 1rem; }}
   .cover-text h1 {{
     margin: 0; font-weight: 400; color: var(--dark);
-    font-size: clamp(1.25rem, 2.4vw, 2.05rem); line-height: 1.3;
+    font-size: clamp(1.35rem, 2.6vw, 2.2rem); line-height: 1.3;
   }}
   .cover-subtitle {{
     margin-top: 1rem; color: var(--crimson); font-weight: 700;
-    font-size: clamp(0.85rem, 1.3vw, 1.12rem);
+    font-size: clamp(0.95rem, 1.45vw, 1.25rem);
   }}
   /* Content Slides */
   .slide-body {{
     position: absolute;
     left: 5.2%; top: 18.2%; right: 4.8%; bottom: 8.5%;
     display: flex; flex-direction: column;
-    overflow: hidden;
+    overflow-y: auto;
+    padding-right: 0.35rem;
   }}
   .slide-body.split-layout {{
     flex-direction: row; gap: 2.2%; align-items: flex-start;
   }}
   .slide-body.stacked-top,
   .slide-body.stacked-bottom {{
-    flex-direction: column; align-items: center; justify-content: center; gap: 0.65rem;
+    flex-direction: column; align-items: center; justify-content: center; gap: 0.75rem;
   }}
   .stacked-image {{
     flex: 1 1 auto; min-height: 0; width: 100%;
@@ -1698,56 +1700,57 @@ def render_html_deck(html_slides: List[Dict], site_name: str, output_html_path: 
   }}
   .image-col img {{ max-width: 100%; max-height: 100%; object-fit: contain; }}
   .body-subheading {{
-    margin: calc(0.42rem * var(--slide-scale)) 0 calc(0.24rem * var(--slide-scale)) 0;
+    margin: calc(0.65rem * var(--slide-scale)) 0 calc(0.42rem * var(--slide-scale)) 0;
     color: var(--crimson);
     font-weight: 700;
-    font-size: calc(clamp(0.82rem, {round(body_vw * 1.12, 3)}vw, {round(body_max_rem * 1.12, 3)}rem) * var(--slide-scale));
-    line-height: 1.3;
+    font-size: calc(clamp(1.12rem, {round(body_vw * 1.12, 3)}vw, {round(body_max_rem * 1.12, 3)}rem) * var(--slide-scale));
+    line-height: 1.35;
   }}
   .body-subheading:first-child {{ margin-top: 0; }}
   .body-para {{
-    margin: 0 0 calc(0.40rem * var(--slide-scale)) 0;
-    font-size: calc(clamp(0.74rem, {body_vw}vw, {body_max_rem}rem) * var(--slide-scale));
-    line-height: 1.34;
+    margin: 0 0 calc(0.75rem * var(--slide-scale)) 0;
+    font-size: calc(clamp(1.05rem, {body_vw}vw, {body_max_rem}rem) * var(--slide-scale));
+    line-height: 1.48;
   }}
   .inline-callout {{
     background: var(--card-bg);
     border-radius: 8px;
-    padding: calc(0.42rem * var(--slide-scale)) 0.85rem;
-    margin: 0 0 calc(0.42rem * var(--slide-scale)) 0;
+    padding: calc(0.65rem * var(--slide-scale)) 1rem;
+    margin: 0 0 calc(0.75rem * var(--slide-scale)) 0;
     text-align: center;
-    font-size: calc(clamp(0.78rem, {round(body_vw * 1.05, 3)}vw, {round(body_max_rem * 1.05, 3)}rem) * var(--slide-scale));
+    font-size: calc(clamp(1.08rem, {round(body_vw * 1.05, 3)}vw, {round(body_max_rem * 1.05, 3)}rem) * var(--slide-scale));
+    line-height: 1.45;
   }}
   .body-list {{
-    margin: 0 0 calc(0.40rem * var(--slide-scale)) 1.30rem; padding: 0;
-    font-size: calc(clamp(0.74rem, {body_vw}vw, {body_max_rem}rem) * var(--slide-scale));
-    line-height: 1.33;
+    margin: 0 0 calc(0.80rem * var(--slide-scale)) 1.45rem; padding: 0;
+    font-size: calc(clamp(1.05rem, {body_vw}vw, {body_max_rem}rem) * var(--slide-scale));
+    line-height: 1.48;
   }}
-  .body-list li {{ margin-bottom: calc(0.26rem * var(--slide-scale)); }}
+  .body-list li {{ margin-bottom: calc(0.50rem * var(--slide-scale)); }}
   .body-list li.sub-bullet {{
-    margin-left: 1.20rem;
-    font-size: calc(clamp(0.69rem, {round(body_vw * 0.92, 3)}vw, {round(body_max_rem * 0.92, 3)}rem) * var(--slide-scale));
+    margin-left: 1.25rem;
+    font-size: calc(clamp(0.96rem, {round(body_vw * 0.92, 3)}vw, {round(body_max_rem * 0.92, 3)}rem) * var(--slide-scale));
   }}
   .inline-code {{ color: var(--crimson); font-weight: 700; font-family: inherit; }}
   a {{ color: var(--link); text-decoration: none; font-weight: 600; }}
   a:hover {{ text-decoration: underline; }}
   /* Tables */
   .styled-table {{
-    width: 100%; border-collapse: collapse; margin-bottom: 0.42rem;
-    font-size: calc(clamp(0.67rem, {round(body_vw * 0.86, 3)}vw, {round(body_max_rem * 0.88, 3)}rem) * var(--slide-scale));
+    width: 100%; border-collapse: collapse; margin-bottom: 0.70rem;
+    font-size: calc(clamp(0.92rem, {round(body_vw * 0.86, 3)}vw, {round(body_max_rem * 0.88, 3)}rem) * var(--slide-scale));
   }}
   .styled-table th {{
     background: var(--crimson); color: #ffffff; text-align: left;
-    padding: calc(0.30rem * var(--slide-scale)) 0.46rem; border: 1px solid var(--crimson);
+    padding: calc(0.45rem * var(--slide-scale)) 0.60rem; border: 1px solid var(--crimson);
   }}
   .styled-table td {{
-    padding: calc(0.28rem * var(--slide-scale)) 0.46rem; border: 1px solid var(--border);
-    vertical-align: middle; line-height: 1.26;
+    padding: calc(0.42rem * var(--slide-scale)) 0.60rem; border: 1px solid var(--border);
+    vertical-align: middle; line-height: 1.36;
   }}
   .styled-table tbody tr:nth-child(odd) {{ background: var(--alt-row); }}
   .styled-table tbody tr:nth-child(even) {{ background: #ffffff; }}
   /* Live Streamlit Iframe Slide */
-  .streamlit-body {{ top: 19.2%; bottom: 6.5%; }}
+  .streamlit-body {{ top: 19.2%; bottom: 6.5%; overflow-y: hidden; padding-right: 0; }}
   .live-frame {{
     position: relative; flex: 1; width: 100%;
     border: 1px solid var(--border); background: #fff;
@@ -1831,6 +1834,22 @@ def render_html_deck(html_slides: List[Dict], site_name: str, output_html_path: 
           e.preventDefault(); show(current - 1);
         }}
       }});
+
+      function fitSlideBodies() {{
+        document.querySelectorAll('.slide-body').forEach((body) => {{
+          if (body.classList.contains('streamlit-body')) return;
+          const prevDisplay = body.closest('.slide').style.display;
+          body.closest('.slide').style.display = 'block';
+          let scale = parseFloat(body.style.getPropertyValue('--slide-scale')) || 1.0;
+          while (body.scrollHeight > body.clientHeight + 2 && scale > 0.72) {{
+            scale = Math.round((scale - 0.03) * 1000) / 1000;
+            body.style.setProperty('--slide-scale', scale);
+          }}
+          body.closest('.slide').style.display = prevDisplay;
+        }});
+      }}
+      window.addEventListener('load', fitSlideBodies);
+      window.addEventListener('resize', fitSlideBodies);
     }})();
   </script>
 </body>
@@ -2111,4 +2130,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
