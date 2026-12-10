@@ -12,7 +12,7 @@ Convert a GitHub.io / MkDocs Markdown ZIP archive into:
      embedded images, and LIVE interactive Streamlit iframes on the results slides.
 
 Usage:
-    python github_zip_to_pptx_2.py hoopavalley.zip -o HoopaValley_Workshop.pptx \
+    python github_zip_to_pptx_3.py hoopavalley.zip -o HoopaValley_Workshop.pptx \
         --template "Scenario Course_NTICCReno_October 2026.pptx"
 """
 
@@ -595,6 +595,10 @@ PAGE_BREAK_COMMENT_RE = re.compile(
     r"""<!--\s*(?:page-?break|new-?page|slide(?:-?break)?)\s*-->""",
     re.IGNORECASE,
 )
+SLIDE_HORIZONTAL_COMMENT_RE = re.compile(
+    r"""<!--\s*slide-?horizontal\s*(?:-->|>)""",
+    re.IGNORECASE,
+)
 PAGE_BREAK_LATEX_RE = re.compile(
     r"""^\s*\\(?:newpage|pagebreak)\s*$""",
     re.MULTILINE,
@@ -609,18 +613,22 @@ PAGE_BREAK_MD_HR_RE = re.compile(
 )
 
 
+HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+
+
 def normalize_page_breaks_to_markers(md_text: str) -> str:
-    """Convert explicit Markdown/HTML/CSS/LaTeX page breaks into standalone `[[PAGE_BREAK]]` lines."""
+    """Convert explicit Markdown/HTML/CSS/LaTeX page breaks into standalone `[[PAGE_BREAK]]` lines and strip other comments."""
     text = re.sub(r"\A---\s*\n.*?\n---\s*(?:\n|$)", "", md_text, count=1, flags=re.DOTALL)
     text = text.replace("\x0c", "\n[[PAGE_BREAK]]\n")
     text = PAGE_BREAK_HTML_RE.sub("\n[[PAGE_BREAK]]\n", text)
     text = PAGE_BREAK_CLASS_RE.sub("\n[[PAGE_BREAK]]\n", text)
     text = PAGE_BREAK_COMMENT_RE.sub("\n[[PAGE_BREAK]]\n", text)
+    text = SLIDE_HORIZONTAL_COMMENT_RE.sub("\n[[SLIDE_HORIZONTAL]]\n", text)
+    text = HTML_COMMENT_RE.sub("", text)  # Strip all remaining <!-- ... --> comments
     text = PAGE_BREAK_LATEX_RE.sub("\n[[PAGE_BREAK]]\n", text)
     text = PAGE_BREAK_HR_TAG_RE.sub("\n[[PAGE_BREAK]]\n", text)
     text = PAGE_BREAK_MD_HR_RE.sub("\n[[PAGE_BREAK]]\n", text)
     return text
-
 
 def parse_html_img_tag(tag_attrs: str) -> Optional[Dict]:
     """Extract src, alt, and optional width from an HTML <img> tag's attribute string."""
@@ -671,8 +679,8 @@ def _clean_inline_html(text: str) -> str:
 def parse_markdown_sections(md_text: str, fallback_title: str = "Workshop Slide") -> Dict:
     """
     Parse a single MkDocs Markdown file into structured slide sections, preserving
-    heading level (`level`: 2 vs 3) and callout/blockquote cues so the slide
-    splitter respects natural instructional boundaries without hardcoded strings.
+    heading level (`level`: 2 vs 3), explicit `<!-- slide-break -->` splits, and
+    `<!-- slide-horizontal -->` layout directives.
     """
     iframe_match = re.search(r'<iframe[^>]+src=["\']([^"\']+)["\']', md_text, re.IGNORECASE)
     iframe_url = iframe_match.group(1).replace("&amp;", "&") if iframe_match else None
@@ -693,7 +701,7 @@ def parse_markdown_sections(md_text: str, fallback_title: str = "Workshop Slide"
     lines = cleaned.splitlines()
     page_title = fallback_title
     sections = []
-    current = {"title": None, "blocks": []}
+    current = {"title": None, "blocks": [], "horizontal": False}
 
     i = 0
     while i < len(lines):
@@ -705,11 +713,16 @@ def parse_markdown_sections(md_text: str, fallback_title: str = "Workshop Slide"
             continue
 
         if stripped == "[[PAGE_BREAK]]":
-            if current["blocks"]:
+            if current["blocks"] or current["title"] is not None:
                 if current["title"] is None:
                     current["title"] = page_title
                 sections.append(current)
-                current = {"title": None, "blocks": []}
+                current = {"title": None, "blocks": [], "horizontal": False}
+            i += 1
+            continue
+
+        if stripped == "[[SLIDE_HORIZONTAL]]":
+            current["horizontal"] = True
             i += 1
             continue
 
@@ -755,7 +768,7 @@ def parse_markdown_sections(md_text: str, fallback_title: str = "Workshop Slide"
         tok_m = re.match(r"^\[\[IMG_TOKEN\|([^|]*)\|([^|]*)\|([^]]*)\]\]$", stripped)
         if tok_m:
             src_val = urllib.parse.unquote(tok_m.group(1))
-            alt_val = urllib.parse.quote(tok_m.group(2))
+            alt_val = urllib.parse.unquote(tok_m.group(2))
             w_val = int(tok_m.group(3)) if tok_m.group(3).isdigit() else None
             current["blocks"].append({"type": "image", "alt": alt_val, "src": src_val, "width_px": w_val})
             i += 1
@@ -805,6 +818,7 @@ def parse_markdown_sections(md_text: str, fallback_title: str = "Workshop Slide"
             if (
                 not nxt
                 or nxt == "[[PAGE_BREAK]]"
+                or nxt == "[[SLIDE_HORIZONTAL]]"
                 or nxt.startswith("#")
                 or nxt.startswith(">")
                 or nxt.startswith("|")
@@ -1120,14 +1134,7 @@ def expand_splittable_blocks(
 def group_atomic_markdown_units(blocks: List[Dict]) -> List[List[Dict]]:
     """
     Group semantically coupled Markdown blocks into indivisible units using
-    purely structural Markdown cues (zero hardcoded phrases):
-      1. Any `subheading` (H2/H3) stays attached to the content block(s) after it.
-      2. A `paragraph` that introduces a `callout` (or ends with ':' before a
-         short bullet list) stays attached to that `callout` and its following
-         short bullet list (`<= 5` items)—so an activity prompt + SMS/WhatsApp
-         box + command keywords always stay on the same slide.
-      3. A `callout` followed immediately by a short bullet list (`<= 5` items)
-         stays grouped with that list.
+    purely structural Markdown cues (zero hardcoded phrases).
     """
     if not blocks:
         return []
@@ -1140,19 +1147,15 @@ def group_atomic_markdown_units(blocks: List[Dict]) -> List[List[Dict]]:
         unit = [blocks[i]]
         i += 1
 
-        # Keep extending `unit` while structural keep-with-next rules apply
         while i < n:
             prev = unit[-1]
             nxt = blocks[i]
 
-            # Rule 1: Subheading always attaches to the block immediately following it
             if prev["type"] == "subheading":
                 unit.append(nxt)
                 i += 1
                 continue
 
-            # Rule 2: A paragraph introducing a callout card, or a paragraph ending
-            # with ':' / '?' directly introducing a short bullet list (<= 5 items)
             if prev["type"] == "paragraph":
                 if nxt["type"] == "callout":
                     unit.append(nxt)
@@ -1165,7 +1168,6 @@ def group_atomic_markdown_units(blocks: List[Dict]) -> List[List[Dict]]:
                         i += 1
                         continue
 
-            # Rule 3: A callout card followed by a short list of commands/steps (<= 5 items)
             if prev["type"] == "callout" and nxt["type"] == "bullets" and len(nxt["items"]) <= 5:
                 unit.append(nxt)
                 i += 1
@@ -1187,12 +1189,7 @@ def split_blocks_into_slide_pages(
     max_h: float,
 ) -> List[List[Dict]]:
     """
-    Partition `blocks` into slide-sized pages before rendering:
-      - Keeps atomic instructional units (`subheading` + `paragraph` + `callout` +
-        short `bullets`) together on the same slide whenever the unit fits on a
-        single slide.
-      - Prefers splitting right before an `H2` (`level == 2`) subheading when the
-        current slide is already >= 55% full so pages divide at clean section breaks.
+    Partition `blocks` into slide-sized pages before rendering.
     """
     if not blocks:
         return [[]]
@@ -1211,8 +1208,6 @@ def split_blocks_into_slide_pages(
             unit[0]["type"] == "subheading" and unit[0].get("level", 2) == 2
         )
 
-        # Split before this unit if it overflows the slide, OR if a new H2 section
-        # starts after the slide is already well-populated (>= 58% full)
         should_break = False
         if curr_page:
             if curr_h + inter_gap + unit_h > max_h:
@@ -1285,13 +1280,14 @@ def build_content_slides(
     html_slides: List[Dict],
     body_font_pt: float = 13.5,
     min_font_pt: float = 11.0,
+    horizontal: bool = False,
 ) -> int:
     """
-    Build one or more content slides from `blocks`:
-      1. Scales font size up on sparse slides and down to `min_font_pt` on dense slides.
-      2. If content still exceeds one slide at `min_font_pt`, proactively splits across
-         `(Cont.)` slides at natural Markdown boundaries while keeping instructional
-         sequences together.
+    Build a content slide from `blocks`:
+      1. Never automatically breaks a slide into multiple slides when content is long
+         (only explicit <!-- slide-break --> / page breaks split slides).
+      2. Places images on the RIGHT with text on the left by default, or on the TOP
+         with text below when `horizontal=True` (<!-- slide-horizontal -->).
     """
     images = [b for b in blocks if b["type"] == "image"]
     non_images = [b for b in blocks if b["type"] != "image"]
@@ -1306,54 +1302,45 @@ def build_content_slides(
             img_path = candidate
             img_width_px = images[0].get("width_px")
 
-    image_layout = classify_image_layout(blocks, non_images, body_font_pt) if has_image else "none"
+    if has_image:
+        image_layout = "top" if horizontal else "right"
+    else:
+        image_layout = "none"
     avail_h = USABLE_CONTENT_H * 0.92
 
     if image_layout == "right":
         first_width = SPLIT_CONTENT_WIDTH
-        chosen_font_pt, compact_mode, fits_single = choose_best_fit_for_section(
+        chosen_font_pt, compact_mode, _ = choose_best_fit_for_section(
             non_images, first_width, body_font_pt, min_font_pt, available_h=avail_h
         )
-    elif image_layout in ("top", "bottom"):
+    elif image_layout == "top":
         first_width = FULL_CONTENT_WIDTH
-        chosen_font_pt = max(body_font_pt, 15.0)
-        compact_mode = False
-        fits_single = True
+        txt_avail_h = max(1.10, USABLE_CONTENT_H * 0.45)
+        chosen_font_pt, compact_mode, _ = choose_best_fit_for_section(
+            non_images, first_width, body_font_pt, min_font_pt, available_h=txt_avail_h
+        )
     else:
         first_width = FULL_CONTENT_WIDTH
-        chosen_font_pt, compact_mode, fits_single = choose_best_fit_for_section(
+        chosen_font_pt, compact_mode, _ = choose_best_fit_for_section(
             non_images, first_width, body_font_pt, min_font_pt, available_h=avail_h
         )
 
-    if not fits_single:
-        chosen_font_pt = round(max(min_font_pt + 0.5, (body_font_pt + min_font_pt) / 2.0), 2)
-        compact_mode = True
-
-    prepared_blocks = expand_splittable_blocks(
-        non_images, first_width, chosen_font_pt, compact=compact_mode, max_h=avail_h
-    )
-    pages = split_blocks_into_slide_pages(
-        prepared_blocks,
-        first_page_width=first_width,
-        cont_page_width=FULL_CONTENT_WIDTH,
-        body_font_pt=chosen_font_pt,
-        compact=compact_mode,
-        max_h=avail_h,
-    )
+    pages = [non_images]
 
     stacked_text_top = CONTENT_TOP_START
     stacked_img_top = 1.06
     stacked_img_max_h = 3.15
     if image_layout in ("top", "bottom") and non_images:
-        txt_h = max(0.45, estimate_blocks_total_height(pages[0], first_width, chosen_font_pt, compact=False) + 0.08)
+        txt_h = max(0.45, estimate_blocks_total_height(pages[0], first_width, chosen_font_pt, compact=compact_mode) + 0.08)
+        txt_h = min(txt_h, USABLE_CONTENT_H * 0.55)
         if image_layout == "top":
             stacked_img_top = 1.05
-            stacked_img_max_h = max(2.40, MAX_CONTENT_BOTTOM - stacked_img_top - txt_h - 0.14)
+            stacked_img_max_h = max(1.65, MAX_CONTENT_BOTTOM - stacked_img_top - txt_h - 0.12)
             stacked_text_top = stacked_img_top + stacked_img_max_h + 0.10
         else:
             stacked_text_top = 1.04
             stacked_img_top = stacked_text_top + txt_h + 0.10
-            stacked_img_max_h = max(2.40, MAX_CONTENT_BOTTOM - stacked_img_top)
+            stacked_img_max_h = max(1.65, MAX_CONTENT_BOTTOM - stacked_img_top)
 
     slide_num = start_slide_num
 
@@ -1362,13 +1349,7 @@ def build_content_slides(
         cur_layout = image_layout if include_image else "none"
         page_width = first_width if include_image else FULL_CONTENT_WIDTH
 
-        if len(pages) > 1:
-            page_font_pt, page_compact, _ = choose_best_fit_for_section(
-                page_blocks, page_width, body_font_pt, min_font_pt, available_h=avail_h
-            )
-        else:
-            page_font_pt, page_compact = chosen_font_pt, compact_mode
-
+        page_font_pt, page_compact = chosen_font_pt, compact_mode
         sub_font_pt = max(9.5, page_font_pt - 1.0)
         title_for_slide = slide_title if part_idx == 1 else f"{strip_md_inline(slide_title)} (Cont.)"
 
@@ -1462,7 +1443,7 @@ def build_content_slides(
                 tf.word_wrap = True
                 tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
                 p = tf.paragraphs[0]
-                p.alignment = PP_ALIGN.CENTER if center_stacked_text else PP_ALIGN.LEFT
+                p.alignment = PP_ALIGN.CENTER if (center_stacked_text and len(page_blocks) == 1) else PP_ALIGN.LEFT
                 add_formatted_runs(p, block["text"], base_size_pt=page_font_pt, base_color=COLOR_DARK)
             elif block["type"] == "bullets":
                 tb = slide.shapes.add_textbox(Inches(CONTENT_LEFT), Inches(cursor_top), Inches(page_width), Inches(render_h))
@@ -1545,7 +1526,7 @@ def render_html_deck(html_slides: List[Dict], site_name: str, output_html_path: 
                   <div class="live-frame">
                     <div class="live-loading">
                       <div class="live-spinner"></div>
-                      <div>Loading live Streamlit results&hellip;</div>
+                      <div>Loading live results&hellip;</div>
                     </div>
                     <iframe
                       src="{url_esc}"
@@ -1805,8 +1786,8 @@ def render_html_deck(html_slides: List[Dict], site_name: str, output_html_path: 
     display: flex; align-items: center; justify-content: center;
   }}
   .stacked-image img {{ max-width: 100%; max-height: 100%; object-fit: contain; }}
-  .stacked-caption {{ flex: 0 0 auto; width: 100%; text-align: center; }}
-  .stacked-caption .body-para {{ margin-bottom: 0; }}
+  .stacked-caption {{ flex: 0 0 auto; width: 100%; text-align: left; }}
+  .stacked-caption .body-para:only-child {{ text-align: center; margin-bottom: 0; }}
   .content-col {{ flex: 1; min-width: 0; }}
   .image-col {{
     flex: 0 0 34%; height: 92%;
@@ -2129,6 +2110,7 @@ def convert_zip_to_pptx_and_html(
                         html_slides,
                         body_font_pt=body_font_pt,
                         min_font_pt=min_font_pt,
+                        horizontal=first_sec.get("horizontal", False),
                     )
 
                 for extra_sec in parsed["sections"][1:]:
@@ -2144,6 +2126,7 @@ def convert_zip_to_pptx_and_html(
                             html_slides,
                             body_font_pt=body_font_pt,
                             min_font_pt=min_font_pt,
+                            horizontal=extra_sec.get("horizontal", False),
                         )
                 continue
 
@@ -2175,6 +2158,7 @@ def convert_zip_to_pptx_and_html(
                         html_slides,
                         body_font_pt=body_font_pt,
                         min_font_pt=min_font_pt,
+                        horizontal=sec.get("horizontal", False),
                     )
 
         out_pptx_path = Path(output_pptx)

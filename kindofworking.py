@@ -2,14 +2,17 @@
 """
 Convert a GitHub.io / MkDocs Markdown ZIP archive into:
   1. A PowerPoint deck (.pptx) matching Scenario Course_NTICCReno_October 2026.pptx
-     with zero empty placeholders, smart auto-fit scaling before splitting slides,
-     full HTML <img> + Markdown image parsing, and static dashboard screenshots.
+     with zero empty/master placeholders, deterministic 1-Markdown-page-per-slide
+     mapping, full preservation of Markdown/HTML/CSS/LaTeX page breaks, smart
+     Markdown structure grouping (keeping headings, callouts, and short lists
+     together and preferring H2 section boundaries when splitting), proportional
+     tables, adaptive image placement, and static dashboard screenshots.
   2. A matching self-contained HTML presentation (.html) with the same visual
-     slide chrome, embedded images, and LIVE interactive Streamlit iframes on
-     the results slides.
+     slide chrome, PowerPoint-matched typography, print page-break CSS,
+     embedded images, and LIVE interactive Streamlit iframes on the results slides.
 
 Usage:
-    python github_zip_to_pptx.py hoopavalley.zip -o HoopaValley_Workshop.pptx \
+    python github_zip_to_pptx_2.py hoopavalley.zip -o HoopaValley_Workshop.pptx \
         --template "Scenario Course_NTICCReno_October 2026.pptx"
 """
 
@@ -58,14 +61,19 @@ FONT_FAMILY = "Open Sans"
 SLIDE_WIDTH = Inches(10.0)
 SLIDE_HEIGHT = Inches(5.625)
 
-CONTENT_TOP_START = 1.00      # Below 0.92" crimson banner
-MAX_CONTENT_BOTTOM = 5.08     # Safely above 5.11" NCDP footer logo
+CONTENT_TOP_START = 1.02      # Below 0.92" crimson banner
+MAX_CONTENT_BOTTOM = 4.92     # Safely above bottom NCDP footer logo
+USABLE_CONTENT_H = MAX_CONTENT_BOTTOM - CONTENT_TOP_START  # 3.90"
 CONTENT_LEFT = 0.52
 FULL_CONTENT_WIDTH = 8.96
 SPLIT_CONTENT_WIDTH = 5.65
 IMAGE_RIGHT_LEFT = 6.32
+IMAGE_RIGHT_TOP = 1.12
 IMAGE_RIGHT_MAX_W = 3.22
-IMAGE_RIGHT_MAX_H = 3.75
+IMAGE_RIGHT_MAX_H = 3.65
+
+# Conservative Open Sans character width multiplier so line-wraps never underestimate height
+OPEN_SANS_CHAR_FACTOR = 0.58
 
 
 # ---------------------------------------------------------------------------
@@ -97,10 +105,13 @@ def extract_zip_and_locate_project(zip_path: str, work_dir: str) -> Tuple[Path, 
     return project_root, docs_dir, mkdocs_path
 
 
-def load_mkdocs_config(mkdocs_path: Optional[Path], docs_dir: Path) -> Tuple[str, List[str]]:
-    """Read site_name and ordered Markdown file list from mkdocs.yml (works with or without PyYAML)."""
+def load_mkdocs_config(mkdocs_path: Optional[Path], docs_dir: Path) -> Tuple[str, List[Tuple[str, str]]]:
+    """
+    Read site_name and ordered (nav_label, md_rel_path) entries from mkdocs.yml.
+    Preserves exact page ordering so each Markdown file remains its own slide unit.
+    """
     site_name = "Two-Way Emergency Communication Workshop"
-    nav_files: List[str] = []
+    nav_entries: List[Tuple[str, str]] = []
 
     if mkdocs_path and mkdocs_path.exists():
         raw = mkdocs_path.read_text(encoding="utf-8", errors="replace")
@@ -109,34 +120,39 @@ def load_mkdocs_config(mkdocs_path: Optional[Path], docs_dir: Path) -> Tuple[str
             cfg = yaml.safe_load(cleaned_yaml) or {}
             site_name = cfg.get("site_name", site_name)
 
-            def flatten_nav(items):
+            def flatten_nav(items, parent_label: str = ""):
                 for item in items or []:
                     if isinstance(item, str) and item.endswith(".md"):
-                        nav_files.append(item)
+                        label = parent_label or Path(item).stem.replace("_", " ").title()
+                        nav_entries.append((label, item))
                     elif isinstance(item, dict):
-                        for val in item.values():
+                        for key, val in item.items():
+                            key_str = str(key).strip()
                             if isinstance(val, str) and val.endswith(".md"):
-                                nav_files.append(val)
+                                nav_entries.append((key_str, val))
                             elif isinstance(val, list):
-                                flatten_nav(val)
+                                flatten_nav(val, key_str)
 
             flatten_nav(cfg.get("nav", []))
         else:
             m_site = re.search(r"^site_name:\s*(.+)$", raw, re.MULTILINE)
             if m_site:
                 site_name = m_site.group(1).strip().strip("\"'")
-            for m_md in re.finditer(r"['\"]([A-Za-z0-9_./-]+\.md)['\"]", raw):
-                nav_files.append(m_md.group(1))
+            for m_md in re.finditer(r"(?:([^:\n]+):\s*)?['\"]?([A-Za-z0-9_./-]+\.md)['\"]?", raw):
+                lbl = (m_md.group(1) or "").strip(" -'\"")
+                md_f = m_md.group(2).strip()
+                if not lbl:
+                    lbl = Path(md_f).stem.replace("_", " ").title()
+                nav_entries.append((lbl, md_f))
 
-    if not nav_files:
+    if not nav_entries:
         all_md = sorted(p.name for p in docs_dir.glob("*.md"))
         if "index.md" in all_md:
             all_md.remove("index.md")
-            nav_files = ["index.md"] + all_md
-        else:
-            nav_files = all_md
+            all_md = ["index.md"] + all_md
+        nav_entries = [(Path(f).stem.replace("_", " ").title(), f) for f in all_md]
 
-    return site_name, nav_files
+    return site_name, nav_entries
 
 
 def resolve_doc_image(src: str, docs_dir: Path, md_rel_path: str = "") -> Optional[Path]:
@@ -160,7 +176,6 @@ def resolve_doc_image(src: str, docs_dir: Path, md_rel_path: str = "") -> Option
         if c.exists() and c.is_file():
             return c
 
-    # Fallback: match filename anywhere under docs_dir (ignoring __MACOSX)
     target_name = Path(rel_norm).name.lower()
     for p in docs_dir.rglob("*"):
         if "__MACOSX" not in p.parts and p.is_file() and p.name.lower() == target_name:
@@ -169,16 +184,33 @@ def resolve_doc_image(src: str, docs_dir: Path, md_rel_path: str = "") -> Option
 
 
 # ---------------------------------------------------------------------------
-# Template & Slide Chrome Helpers (Zero Empty Placeholders)
+# Template & Slide Chrome Helpers (Zero Empty/Master Placeholders)
 # ---------------------------------------------------------------------------
+def _strip_prompt_placeholders_from_container(container):
+    """Remove any 'Click to edit...' or 'Click to add...' placeholder shapes from a master/layout."""
+    for shp in list(container.shapes):
+        has_prompt = False
+        if shp.has_text_frame:
+            txt = shp.text_frame.text.strip().lower()
+            if "click to edit" in txt or "click to add" in txt:
+                has_prompt = True
+        if has_prompt:
+            sp = shp._element
+            sp.getparent().remove(sp)
+
+
 def initialize_presentation(template_path: Optional[str]) -> Tuple[Presentation, bool]:
-    """Load template PPTX (clearing sample slides while keeping Master/Logos) or create blank 16:9 deck."""
+    """Load template PPTX (clearing sample slides & master prompts while keeping theme/logos) or create blank 16:9 deck."""
     if template_path and os.path.exists(template_path):
         prs = Presentation(template_path)
         for i in range(len(prs.slides) - 1, -1, -1):
             r_id = prs.slides._sldIdLst[i].rId
             prs.part.drop_rel(r_id)
             del prs.slides._sldIdLst[i]
+        for master in prs.slide_masters:
+            _strip_prompt_placeholders_from_container(master)
+            for layout in master.slide_layouts:
+                _strip_prompt_placeholders_from_container(layout)
         return prs, True
 
     prs = Presentation()
@@ -198,8 +230,9 @@ def get_layout(prs: Presentation, preferred_names: List[str]):
 
 def prune_unused_placeholders(slide, keep_title: bool = False):
     """
-    Remove all placeholder shapes from the slide XML so PowerPoint/Google Slides
-    never displays 'Click to add title', 'Click to add subtitle', or 'Click to add text'.
+    Remove all unused placeholder shapes (and any 'Click to edit/add...' shapes)
+    from the slide XML so PowerPoint/Google Slides/LibreOffice never displays
+    master placeholder prompts.
     """
     title_shp = None
     if keep_title:
@@ -209,10 +242,18 @@ def prune_unused_placeholders(slide, keep_title: bool = False):
             title_shp = None
 
     for shp in list(slide.shapes):
-        if shp.is_placeholder:
-            if keep_title and title_shp is not None and shp == title_shp:
-                continue
-            sp = shp._element
+        if keep_title and title_shp is not None and shp == title_shp:
+            continue
+
+        sp = shp._element
+        is_ph = shp.is_placeholder or (sp.find(".//" + qn("p:ph")) is not None)
+        has_prompt = False
+        if shp.has_text_frame:
+            txt = shp.text_frame.text.strip().lower()
+            if "click to edit" in txt or "click to add" in txt:
+                has_prompt = True
+
+        if is_ph or has_prompt:
             sp.getparent().remove(sp)
 
 
@@ -259,16 +300,16 @@ def apply_standalone_chrome(slide, slide_num: int, is_cover: bool = False):
 
 
 def create_clean_slide(prs: Presentation, using_template: bool, slide_num: int, is_cover: bool = False):
-    """Create a slide with all default 'Click to add...' placeholders stripped."""
+    """Create a slide with all default 'Click to edit/add...' placeholders stripped."""
     if is_cover:
-        layout = get_layout(prs, ["TITLE", "Title Slide", "Blank"])
+        layout = get_layout(prs, ["Blank", "Title Only", "TITLE_ONLY", "Title Slide"])
         slide = prs.slides.add_slide(layout)
         prune_unused_placeholders(slide, keep_title=False)
         if not using_template:
             apply_standalone_chrome(slide, slide_num, is_cover=True)
         return slide
 
-    layout = get_layout(prs, ["Title and Content", "TITLE_ONLY", "Blank"])
+    layout = get_layout(prs, ["Title and Content", "Title Only", "TITLE_ONLY", "Blank"])
     slide = prs.slides.add_slide(layout)
     has_title_ph = using_template and (slide.shapes.title is not None)
     prune_unused_placeholders(slide, keep_title=has_title_ph)
@@ -345,14 +386,14 @@ def md_inline_to_html(text: str) -> str:
         elif tok.startswith("*") and tok.endswith("*"):
             out.append(f"<em>{html.escape(tok[1:-1])}</em>")
         else:
-            out.append(html.escape(tok))
+            out.append(html.escape(tok.replace("`", "")))
     return "".join(out)
 
 
 def add_formatted_runs(
     paragraph,
     text: str,
-    base_size_pt: float = 12.5,
+    base_size_pt: float = 13.5,
     base_color: RGBColor = COLOR_DARK,
     base_bold: bool = False,
     base_italic: bool = False,
@@ -398,7 +439,7 @@ def add_formatted_runs(
             r.font.color.rgb = base_color
         else:
             r = paragraph.add_run()
-            r.text = tok
+            r.text = tok.replace("`", "")
             r.font.name = FONT_FAMILY
             r.font.size = Pt(base_size_pt)
             r.font.bold = base_bold
@@ -420,81 +461,165 @@ def set_bullet_xml(paragraph, level: int = 0):
 def estimate_text_height_in(
     text: str, width_in: float, font_pt: float, is_bullet: bool = False, compact: bool = False
 ) -> float:
-    """Estimate the rendered height (in inches) of a wrapped paragraph or bullet."""
+    """Conservatively estimate rendered height (inches) using Open Sans word-wrap metrics."""
     plain = strip_md_inline(text)
     if not plain:
-        return 0.16
-    effective_w = max(1.2, width_in - (0.28 if is_bullet else 0.08))
-    chars_per_line = max(12, int((effective_w * 72.0) / (font_pt * 0.44)))
-    lines = max(1, math.ceil(len(plain) / chars_per_line))
-    line_mult = 1.12 if compact else 1.16
+        return 0.18
+    effective_w = max(1.2, width_in - (0.34 if is_bullet else 0.14))
+    chars_per_line = max(10, int((effective_w * 72.0) / (font_pt * OPEN_SANS_CHAR_FACTOR)))
+    effective_len = math.ceil(len(plain) * 1.12)
+    lines = max(1, math.ceil(effective_len / chars_per_line))
+    line_mult = 1.25 if compact else 1.34
     line_height_in = (font_pt * line_mult) / 72.0
-    extra_pad = (0.025 if compact else 0.04) if is_bullet else (0.02 if compact else 0.03)
+    extra_pad = (0.05 if compact else 0.08) if is_bullet else (0.04 if compact else 0.07)
     return lines * line_height_in + extra_pad
 
 
-def estimate_table_height_in(
-    rows: List[List[str]], width_in: float, body_font_pt: float = 12.5, compact: bool = False
-) -> float:
-    """Estimate total table height accounting for multi-line wrapped cells."""
+def compute_table_col_widths(rows: List[List[str]], total_width_in: float) -> List[float]:
+    """Allocate table column widths proportionally to content length so dense columns don't over-wrap."""
     if not rows:
-        return 0.40
+        return []
     n_cols = max(len(r) for r in rows)
-    col_w = max(1.0, width_in / max(1, n_cols))
+    if n_cols == 1:
+        return [total_width_in]
+
+    col_weights = []
+    for c in range(n_cols):
+        lengths = []
+        for r_idx, row in enumerate(rows):
+            txt = strip_md_inline(row[c]) if c < len(row) else ""
+            lengths.append(len(txt) * (0.85 if r_idx == 0 else 1.0))
+        max_len = max(lengths) if lengths else 8
+        avg_len = (sum(lengths) / len(lengths)) if lengths else 8
+        weight = max(6.0, 0.65 * max_len + 0.35 * avg_len)
+        col_weights.append(weight)
+
+    min_frac = 0.14 if n_cols <= 4 else 0.10
+    max_frac = 0.60
+    total_w = sum(col_weights)
+    fracs = [max(min_frac, min(max_frac, w / total_w)) for w in col_weights]
+    frac_sum = sum(fracs)
+    return [total_width_in * (f / frac_sum) for f in fracs]
+
+
+def estimate_table_height_in(
+    rows: List[List[str]], width_in: float, body_font_pt: float = 13.5, compact: bool = False
+) -> float:
+    """Estimate total table height accounting for proportional column widths and wrapped cells."""
+    if not rows:
+        return 0.45
+    col_widths = compute_table_col_widths(rows, width_in)
+    n_cols = len(col_widths)
     total_h = 0.0
     header_pt = max(9.5, body_font_pt - 0.5)
     cell_pt = max(9.0, body_font_pt - 1.0)
-    line_mult = 1.10 if compact else 1.14
-    cell_vpad = 0.04 if compact else 0.06
-    min_row_h = 0.24 if compact else 0.28
+    line_mult = 1.22 if compact else 1.30
+    cell_vpad = 0.08 if compact else 0.11
+    min_row_h = 0.28 if compact else 0.34
 
     for r_idx, row in enumerate(rows):
         font_pt = header_pt if r_idx == 0 else cell_pt
         max_lines = 1
-        for cell_txt in row:
+        for c_idx in range(n_cols):
+            cell_txt = row[c_idx] if c_idx < len(row) else ""
             plain = strip_md_inline(cell_txt)
-            chars_per_line = max(8, int(((col_w - 0.14) * 72.0) / (font_pt * 0.44)))
-            lines = max(1, math.ceil(len(plain) / chars_per_line))
+            col_w = col_widths[c_idx]
+            chars_per_line = max(6, int(((col_w - 0.18) * 72.0) / (font_pt * OPEN_SANS_CHAR_FACTOR)))
+            effective_len = math.ceil(len(plain) * 1.12)
+            lines = max(1, math.ceil(effective_len / chars_per_line))
             max_lines = max(max_lines, lines)
         row_h = max(min_row_h, max_lines * ((font_pt * line_mult) / 72.0) + cell_vpad)
         total_h += row_h
     return total_h
 
 
+def estimate_single_block_height(
+    b: Dict, width_in: float, body_font_pt: float, compact: bool = False
+) -> Tuple[float, float]:
+    """Return (block_height_in, trailing_gap_in) for a single content block."""
+    sub_font_pt = max(9.5, body_font_pt - 1.0)
+    if b["type"] == "table":
+        h = estimate_table_height_in(b["rows"], width_in, body_font_pt, compact=compact)
+        gap = 0.08 if compact else 0.11
+    elif b["type"] == "callout":
+        h = estimate_text_height_in(
+            b["text"], width_in - 0.30, body_font_pt + 0.5, is_bullet=False, compact=compact
+        ) + 0.16
+        gap = 0.07 if compact else 0.10
+    elif b["type"] == "subheading":
+        h = estimate_text_height_in(
+            b["text"], width_in, body_font_pt + 1.5, is_bullet=False, compact=compact
+        ) + 0.05
+        gap = 0.04 if compact else 0.07
+    elif b["type"] == "paragraph":
+        h = estimate_text_height_in(b["text"], width_in, body_font_pt, is_bullet=False, compact=compact)
+        gap = 0.06 if compact else 0.09
+    elif b["type"] == "bullets":
+        h = sum(
+            estimate_text_height_in(
+                btxt, width_in, body_font_pt if lvl == 0 else sub_font_pt, is_bullet=True, compact=compact
+            )
+            for lvl, btxt in b["items"]
+        )
+        gap = 0.06 if compact else 0.09
+    else:
+        h, gap = 0.0, 0.0
+    return h, gap
+
+
 def estimate_blocks_total_height(
     blocks: List[Dict], width_in: float, body_font_pt: float, compact: bool = False
 ) -> float:
     """Compute the total vertical height required by a list of blocks."""
-    sub_font_pt = max(9.0, body_font_pt - 1.0)
     total = 0.0
     for idx, b in enumerate(blocks):
-        if b["type"] == "table":
-            h = estimate_table_height_in(b["rows"], width_in, body_font_pt, compact=compact)
-            gap = 0.05 if compact else 0.08
-        elif b["type"] == "callout":
-            h = estimate_text_height_in(b["text"], width_in - 0.24, body_font_pt + 0.5, is_bullet=False, compact=compact) + 0.12
-            gap = 0.05 if compact else 0.07
-        elif b["type"] == "paragraph":
-            h = estimate_text_height_in(b["text"], width_in, body_font_pt, is_bullet=False, compact=compact)
-            gap = 0.04 if compact else 0.06
-        elif b["type"] == "bullets":
-            h = sum(
-                estimate_text_height_in(
-                    btxt, width_in, body_font_pt if lvl == 0 else sub_font_pt, is_bullet=True, compact=compact
-                )
-                for lvl, btxt in b["items"]
-            )
-            gap = 0.04 if compact else 0.06
-        else:
-            continue
+        h, gap = estimate_single_block_height(b, width_in, body_font_pt, compact=compact)
         total += h + (gap if idx < len(blocks) - 1 else 0.0)
     return total
 
 
 # ---------------------------------------------------------------------------
-# HTML <img> & Markdown Parser
+# HTML <img>, Page Break & Markdown Parser (1 Markdown Page = 1 Slide Unit)
 # ---------------------------------------------------------------------------
 IMG_TAG_RE = re.compile(r"<img\b([^>]*)/?>", re.IGNORECASE | re.DOTALL)
+
+PAGE_BREAK_HTML_RE = re.compile(
+    r"""<(?:div|p|span|section|br|hr)\b[^>]*(?:page-break-(?:after|before)\s*:\s*always|break-(?:after|before)\s*:\s*page)[^>]*(?:/>|>\s*</(?:div|p|span|section)>|>)""",
+    re.IGNORECASE | re.DOTALL,
+)
+PAGE_BREAK_CLASS_RE = re.compile(
+    r"""<(?:div|p|span|hr|br)\b[^>]*\bclass\s*=\s*["'][^"']*\b(?:page-?break|new-?page|slide-?break)\b[^"']*["'][^>]*(?:/>|>\s*</(?:div|p|span)>|>)""",
+    re.IGNORECASE | re.DOTALL,
+)
+PAGE_BREAK_COMMENT_RE = re.compile(
+    r"""<!--\s*(?:page-?break|new-?page|slide(?:-?break)?)\s*-->""",
+    re.IGNORECASE,
+)
+PAGE_BREAK_LATEX_RE = re.compile(
+    r"""^\s*\\(?:newpage|pagebreak)\s*$""",
+    re.MULTILINE,
+)
+PAGE_BREAK_HR_TAG_RE = re.compile(
+    r"""<hr\b[^>]*/?>""",
+    re.IGNORECASE,
+)
+PAGE_BREAK_MD_HR_RE = re.compile(
+    r"""^\s*(?:-\s*-\s*-[-\s]*|\*\s*\*\s*\*[*\s]*|_\s*_\s*_[_\s]*)$""",
+    re.MULTILINE,
+)
+
+
+def normalize_page_breaks_to_markers(md_text: str) -> str:
+    """Convert explicit Markdown/HTML/CSS/LaTeX page breaks into standalone `[[PAGE_BREAK]]` lines."""
+    text = re.sub(r"\A---\s*\n.*?\n---\s*(?:\n|$)", "", md_text, count=1, flags=re.DOTALL)
+    text = text.replace("\x0c", "\n[[PAGE_BREAK]]\n")
+    text = PAGE_BREAK_HTML_RE.sub("\n[[PAGE_BREAK]]\n", text)
+    text = PAGE_BREAK_CLASS_RE.sub("\n[[PAGE_BREAK]]\n", text)
+    text = PAGE_BREAK_COMMENT_RE.sub("\n[[PAGE_BREAK]]\n", text)
+    text = PAGE_BREAK_LATEX_RE.sub("\n[[PAGE_BREAK]]\n", text)
+    text = PAGE_BREAK_HR_TAG_RE.sub("\n[[PAGE_BREAK]]\n", text)
+    text = PAGE_BREAK_MD_HR_RE.sub("\n[[PAGE_BREAK]]\n", text)
+    return text
 
 
 def parse_html_img_tag(tag_attrs: str) -> Optional[Dict]:
@@ -521,12 +646,7 @@ def parse_html_img_tag(tag_attrs: str) -> Optional[Dict]:
 
 
 def normalize_html_images_to_markers(md_text: str) -> str:
-    """
-    Convert any <img ...> HTML tags (including those inside <div> or <p> wrappers)
-    into standalone `[[IMG_TOKEN:...]]` lines BEFORE stripping layout HTML tags,
-    so tags like `<img src="HoopaFireDepartment.jpg" alt="Hoopa Fire" style="width:300px;">`
-    are never lost or rendered as raw HTML text.
-    """
+    """Convert <img ...> HTML tags into standalone `[[IMG_TOKEN:...]]` lines."""
     def _repl(match: re.Match) -> str:
         parsed = parse_html_img_tag(match.group(1))
         if not parsed:
@@ -539,19 +659,30 @@ def normalize_html_images_to_markers(md_text: str) -> str:
     return IMG_TAG_RE.sub(_repl, md_text)
 
 
-def parse_markdown_sections(md_text: str) -> Dict:
+def _clean_inline_html(text: str) -> str:
+    """Convert inline HTML formatting tags to Markdown and strip stray container tags."""
+    text = re.sub(r"<br\s*/?>", " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"<(?:strong|b)\b[^>]*>(.*?)</(?:strong|b)>", r"**\1**", text, flags=re.IGNORECASE | re.DOTALL)
+    text = re.sub(r"<(?:em|i)\b[^>]*>(.*?)</(?:em|i)>", r"*\1*", text, flags=re.IGNORECASE | re.DOTALL)
+    text = re.sub(r"<[^>]+>", "", text)
+    return html.unescape(text).strip()
+
+
+def parse_markdown_sections(md_text: str, fallback_title: str = "Workshop Slide") -> Dict:
     """
-    Parse a MkDocs Markdown file into structured slide units:
-    - page_title (# ...)
-    - iframe_url (if Streamlit embed exists)
-    - sections (list of dicts with title and blocks)
+    Parse a single MkDocs Markdown file into structured slide sections, preserving
+    heading level (`level`: 2 vs 3) and callout/blockquote cues so the slide
+    splitter respects natural instructional boundaries without hardcoded strings.
     """
     iframe_match = re.search(r'<iframe[^>]+src=["\']([^"\']+)["\']', md_text, re.IGNORECASE)
     iframe_url = iframe_match.group(1).replace("&amp;", "&") if iframe_match else None
 
-    # Preserve HTML <img> tags before stripping layout <div> / <style> / <iframe> blocks
-    cleaned = normalize_html_images_to_markers(md_text)
+    cleaned = normalize_page_breaks_to_markers(md_text)
+    cleaned = normalize_html_images_to_markers(cleaned)
     cleaned = re.sub(r"<style>.*?</style>", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r"<h1\b[^>]*>(.*?)</h1>", lambda m: f"\n# {_clean_inline_html(m.group(1))}\n", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r"<h2\b[^>]*>(.*?)</h2>", lambda m: f"\n## {_clean_inline_html(m.group(1))}\n", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r"<h3\b[^>]*>(.*?)</h3>", lambda m: f"\n### {_clean_inline_html(m.group(1))}\n", cleaned, flags=re.DOTALL | re.IGNORECASE)
     cleaned = re.sub(r"<div[^>]*>", "\n", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"</div>", "\n", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"<p[^>]*>", "\n", cleaned, flags=re.IGNORECASE)
@@ -560,7 +691,7 @@ def parse_markdown_sections(md_text: str) -> Dict:
     cleaned = re.sub(r"^\s*Loading live results(?:…|\.\.\.)\s*$", "", cleaned, flags=re.MULTILINE)
 
     lines = cleaned.splitlines()
-    page_title = "Workshop Slide"
+    page_title = fallback_title
     sections = []
     current = {"title": None, "blocks": []}
 
@@ -573,36 +704,63 @@ def parse_markdown_sections(md_text: str) -> Dict:
             i += 1
             continue
 
+        if stripped == "[[PAGE_BREAK]]":
+            if current["blocks"]:
+                if current["title"] is None:
+                    current["title"] = page_title
+                sections.append(current)
+                current = {"title": None, "blocks": []}
+            i += 1
+            continue
+
         if stripped.startswith("# ") and not stripped.startswith("## "):
-            page_title = strip_md_inline(stripped[2:])
-            if current["title"] is None:
-                current["title"] = page_title
+            h1_clean = strip_md_inline(_clean_inline_html(stripped[2:]))
+            if h1_clean:
+                page_title = h1_clean
+                if current["title"] is None:
+                    current["title"] = page_title
             i += 1
             continue
 
-        if stripped.startswith("## "):
-            h2_raw = stripped[3:].strip()
-            # Keep inline SMS instruction banners inside the current slide rather than splitting
-            if re.search(r"by text or WhatsApp to", h2_raw, re.IGNORECASE):
-                current["blocks"].append({"type": "callout", "text": h2_raw})
-            else:
-                if current["blocks"]:
-                    sections.append(current)
-                current = {"title": strip_md_inline(h2_raw), "blocks": []}
+        if stripped.startswith("## ") or stripped.startswith("### "):
+            h_level = 3 if stripped.startswith("### ") else 2
+            raw_h = stripped.lstrip("#").strip()
+            h_clean = _clean_inline_html(raw_h)
+            if h_clean:
+                if re.search(r"by text or WhatsApp to", h_clean, re.IGNORECASE):
+                    current["blocks"].append({"type": "callout", "text": h_clean})
+                elif current["title"] is None and not current["blocks"] and len(sections) > 0:
+                    current["title"] = strip_md_inline(h_clean)
+                else:
+                    current["blocks"].append({
+                        "type": "subheading",
+                        "text": strip_md_inline(h_clean),
+                        "level": h_level,
+                    })
             i += 1
             continue
 
-        # Normalized HTML <img> token
+        # Blockquote (`> ...`) -> render as styled callout card
+        if stripped.startswith(">"):
+            quote_lines = []
+            while i < len(lines) and lines[i].strip().startswith(">"):
+                q_txt = _clean_inline_html(lines[i].strip().lstrip(">").strip())
+                if q_txt:
+                    quote_lines.append(q_txt)
+                i += 1
+            if quote_lines:
+                current["blocks"].append({"type": "callout", "text": " ".join(quote_lines)})
+            continue
+
         tok_m = re.match(r"^\[\[IMG_TOKEN\|([^|]*)\|([^|]*)\|([^]]*)\]\]$", stripped)
         if tok_m:
             src_val = urllib.parse.unquote(tok_m.group(1))
-            alt_val = urllib.parse.unquote(tok_m.group(2))
+            alt_val = urllib.parse.quote(tok_m.group(2))
             w_val = int(tok_m.group(3)) if tok_m.group(3).isdigit() else None
             current["blocks"].append({"type": "image", "alt": alt_val, "src": src_val, "width_px": w_val})
             i += 1
             continue
 
-        # Standard Markdown image ![alt](src) or ![alt](src "title")
         img_m = re.match(r"""^!\[([^\]]*)\]\(([^)\s]+)(?:\s+["'][^"']*["'])?\)$""", stripped)
         if img_m:
             current["blocks"].append({
@@ -619,7 +777,7 @@ def parse_markdown_sections(md_text: str) -> Dict:
             while i < len(lines) and lines[i].strip().startswith("|"):
                 row_str = lines[i].strip()
                 if not re.match(r"^\|[\s:|-]+\|$", row_str):
-                    cells = [c.strip() for c in row_str.strip("|").split("|")]
+                    cells = [_clean_inline_html(c) for c in row_str.strip("|").split("|")]
                     table_rows.append(cells)
                 i += 1
             if table_rows:
@@ -628,31 +786,40 @@ def parse_markdown_sections(md_text: str) -> Dict:
 
         if re.match(r"^(\s*)[-*+]\s+", line):
             bullets = []
-            while i < len(lines) and re.match(r"^(\s*)[-*+]\s+", lines[i]):
-                m = re.match(r"^(\s*)[-*+]\s+(.*)$", lines[i])
+            while i < len(lines) and re.match(r"^(\s*)[-*+]\s*(.*)$", lines[i]):
+                m = re.match(r"^(\s*)[-*+]\s*(.*)$", lines[i])
                 indent_spaces = len(m.group(1))
                 lvl = 1 if indent_spaces >= 2 else 0
-                bullets.append((lvl, m.group(2).strip()))
+                item_txt = _clean_inline_html(m.group(2))
+                if item_txt:
+                    bullets.append((lvl, item_txt))
                 i += 1
-            current["blocks"].append({"type": "bullets", "items": bullets})
+            if bullets:
+                current["blocks"].append({"type": "bullets", "items": bullets})
             continue
 
-        para_lines = [stripped]
+        para_lines = [_clean_inline_html(stripped)]
         i += 1
         while i < len(lines):
             nxt = lines[i].strip()
             if (
                 not nxt
+                or nxt == "[[PAGE_BREAK]]"
                 or nxt.startswith("#")
+                or nxt.startswith(">")
                 or nxt.startswith("|")
                 or nxt.startswith("[[IMG_TOKEN|")
                 or re.match(r"^[-*+]\s+", nxt)
                 or re.match(r"^!\[", nxt)
             ):
                 break
-            para_lines.append(nxt)
+            cleaned_nxt = _clean_inline_html(nxt)
+            if cleaned_nxt:
+                para_lines.append(cleaned_nxt)
             i += 1
-        current["blocks"].append({"type": "paragraph", "text": " ".join(para_lines)})
+        joined_para = " ".join(p for p in para_lines if p).strip()
+        if joined_para:
+            current["blocks"].append({"type": "paragraph", "text": joined_para})
 
     if current["blocks"] or not sections:
         if current["title"] is None:
@@ -677,6 +844,7 @@ def add_picture_fit(
     max_w: float,
     max_h: float,
     width_px_hint: Optional[int] = None,
+    respect_width_hint: bool = True,
 ):
     """Insert an image scaled proportionally within (max_w, max_h) and centered in the box."""
     with Image.open(img_path) as im:
@@ -684,9 +852,8 @@ def add_picture_fit(
     aspect = w_px / float(h_px)
 
     effective_max_w = max_w
-    if width_px_hint is not None and width_px_hint > 0:
-        # Convert CSS px (96 dpi) to inches, capped to the container max_w
-        effective_max_w = min(max_w, max(1.5, width_px_hint / 96.0))
+    if respect_width_hint and width_px_hint is not None and width_px_hint > 0:
+        effective_max_w = min(max_w, max(1.8, width_px_hint / 96.0))
 
     box_aspect = effective_max_w / float(max_h)
     if aspect >= box_aspect:
@@ -710,7 +877,7 @@ def build_cover_slide(
     html_slides: List[Dict],
     hero_width_px: Optional[int] = None,
 ):
-    """Build Slide 1 cover slide for both PPTX and HTML."""
+    """Build Slide 1 cover slide for both PPTX and HTML without any Master placeholder prompts."""
     slide = create_clean_slide(prs, using_template, 1, is_cover=True)
 
     if hero_img and hero_img.exists():
@@ -718,16 +885,17 @@ def build_cover_slide(
             slide,
             hero_img,
             left=0.70,
-            top=1.30,
+            top=1.25,
             max_w=3.85,
-            max_h=3.65,
+            max_h=3.60,
             width_px_hint=hero_width_px,
+            respect_width_hint=True,
         )
         text_left, text_w = 4.70, 4.90
     else:
         text_left, text_w = 1.00, 8.00
 
-    title_box = slide.shapes.add_textbox(Inches(text_left), Inches(1.85), Inches(text_w), Inches(2.50))
+    title_box = slide.shapes.add_textbox(Inches(text_left), Inches(1.80), Inches(text_w), Inches(2.50))
     tf = title_box.text_frame
     tf.word_wrap = True
     tf.vertical_anchor = MSO_ANCHOR.MIDDLE
@@ -765,23 +933,19 @@ def build_results_dashboard_slide(
     iframe_url: str,
     html_slides: List[Dict],
 ):
-    """
-    Build a Streamlit results slide:
-      - PPTX: embeds captured PNG screenshot + live URL link
-      - HTML: embeds LIVE interactive Streamlit <iframe>
-    """
+    """Build a Streamlit results slide (static screenshot in PPTX, live iframe in HTML)."""
     slide = create_clean_slide(prs, using_template, slide_num, is_cover=False)
     set_slide_title(slide, slide_title, using_template)
 
     if screenshot_path and screenshot_path.exists():
         frame = slide.shapes.add_shape(
-            MSO_SHAPE.RECTANGLE, Inches(0.65), Inches(1.12), Inches(8.70), Inches(3.62)
+            MSO_SHAPE.RECTANGLE, Inches(0.65), Inches(1.10), Inches(8.70), Inches(3.52)
         )
         frame.fill.solid()
         frame.fill.fore_color.rgb = COLOR_WHITE
         frame.line.color.rgb = COLOR_BORDER
         frame.line.width = Pt(1.0)
-        add_picture_fit(slide, screenshot_path, left=0.70, top=1.16, max_w=8.60, max_h=3.54)
+        add_picture_fit(slide, screenshot_path, left=0.70, top=1.14, max_w=8.60, max_h=3.44, respect_width_hint=False)
     else:
         card = slide.shapes.add_shape(
             MSO_SHAPE.ROUNDED_RECTANGLE, Inches(0.85), Inches(1.65), Inches(8.30), Inches(2.40)
@@ -800,14 +964,14 @@ def build_results_dashboard_slide(
         r.font.bold = True
         r.font.color.rgb = COLOR_DARK
 
-    url_box = slide.shapes.add_textbox(Inches(3.60), Inches(4.80), Inches(5.90), Inches(0.35))
+    url_box = slide.shapes.add_textbox(Inches(3.40), Inches(4.68), Inches(6.10), Inches(0.32))
     utf = url_box.text_frame
     up = utf.paragraphs[0]
     up.alignment = PP_ALIGN.RIGHT
     ur = up.add_run()
     ur.text = f"Open Live Results: {iframe_url}"
     ur.font.name = FONT_FAMILY
-    ur.font.size = Pt(10.5)
+    ur.font.size = Pt(10.0)
     ur.font.color.rgb = COLOR_LINK
     ur.hyperlink.address = iframe_url
 
@@ -826,18 +990,22 @@ def render_styled_table(
     top: float,
     width: float,
     height: float,
-    body_font_pt: float = 12.5,
+    body_font_pt: float = 13.5,
     compact: bool = False,
 ):
-    """Render a Markdown table into a formatted PowerPoint table matching the crimson/gray palette."""
+    """Render a Markdown table into a formatted PowerPoint table with proportional column widths."""
     n_rows = len(rows)
     n_cols = max(len(r) for r in rows)
     table_shape = slide.shapes.add_table(n_rows, n_cols, Inches(left), Inches(top), Inches(width), Inches(height))
     table = table_shape.table
 
+    col_widths = compute_table_col_widths(rows, width)
+    for c_idx, cw in enumerate(col_widths):
+        table.columns[c_idx].width = Inches(cw)
+
     header_pt = max(9.5, body_font_pt - 0.5)
     cell_pt = max(9.0, body_font_pt - 1.0)
-    v_margin = Inches(0.02 if compact else 0.035)
+    v_margin = Inches(0.03 if compact else 0.045)
 
     for r_idx, row in enumerate(rows):
         is_header = r_idx == 0
@@ -868,42 +1036,54 @@ def choose_best_fit_for_section(
     width_in: float,
     base_font_pt: float,
     min_font_pt: float,
-) -> Tuple[float, bool]:
+    available_h: Optional[float] = None,
+) -> Tuple[float, bool, bool]:
     """
-    Choose the largest font size between `base_font_pt` and `min_font_pt` (and compact spacing
-    if needed) that allows the entire section to fit on ONE slide without splitting.
-    If even `min_font_pt` + compact mode overflows, returns `(min_font_pt, True)` so the
-    slide splitter splits cleanly at the minimum font size.
+    Determine optimal font size and compact flag for `blocks` inside `available_h`.
+    Returns: (chosen_font_pt, compact_mode, fits_on_one_slide)
     """
-    available_h = MAX_CONTENT_BOTTOM - CONTENT_TOP_START
-    if estimate_blocks_total_height(blocks, width_in, base_font_pt, compact=False) <= available_h:
-        return base_font_pt, False
+    if available_h is None:
+        available_h = USABLE_CONTENT_H * 0.90
+
+    base_h = estimate_blocks_total_height(blocks, width_in, base_font_pt, compact=False)
+
+    # Sparse slide boost: scale up moderately when slide is under-filled
+    if 0 < base_h < available_h * 0.50:
+        boosted = base_font_pt + 2.0
+        while boosted > base_font_pt:
+            if estimate_blocks_total_height(blocks, width_in, boosted, compact=False) <= available_h * 0.78:
+                return round(boosted, 2), False, True
+            boosted -= 0.5
+
+    if base_h <= available_h:
+        return base_font_pt, False, True
 
     if estimate_blocks_total_height(blocks, width_in, base_font_pt, compact=True) <= available_h:
-        return base_font_pt, True
+        return base_font_pt, True, True
 
     curr = base_font_pt - 0.5
     while curr >= min_font_pt - 1e-6:
         if estimate_blocks_total_height(blocks, width_in, curr, compact=True) <= available_h:
-            return round(curr, 2), True
+            return round(curr, 2), True, True
         curr -= 0.5
 
-    return min_font_pt, True
+    return min_font_pt, True, False
 
 
 def expand_splittable_blocks(
-    blocks: List[Dict], width_in: float, body_font_pt: float, compact: bool = False
+    blocks: List[Dict], width_in: float, body_font_pt: float, compact: bool = False, max_h: Optional[float] = None
 ) -> List[Dict]:
     """
-    Break oversized bullet lists or tables into smaller chunks so a single block
-    never overflows a slide vertically, while keeping normal blocks intact.
+    Break oversized bullet lists or tables into slide-sized chunks ONLY when a
+    single list or table is larger than a whole slide. Short bullet lists
+    (<= 5 items) are kept atomic so keywords/commands stay together.
     """
-    max_single_slide_h = MAX_CONTENT_BOTTOM - CONTENT_TOP_START - 0.04
-    sub_font_pt = max(9.0, body_font_pt - 1.0)
+    max_single_slide_h = (max_h or (USABLE_CONTENT_H * 0.90)) - 0.05
+    sub_font_pt = max(9.5, body_font_pt - 1.0)
     expanded: List[Dict] = []
 
     for b in blocks:
-        if b["type"] == "bullets":
+        if b["type"] == "bullets" and len(b["items"]) > 5:
             chunk: List[Tuple[int, str]] = []
             chunk_h = 0.0
             for lvl, btext in b["items"]:
@@ -937,6 +1117,163 @@ def expand_splittable_blocks(
     return expanded
 
 
+def group_atomic_markdown_units(blocks: List[Dict]) -> List[List[Dict]]:
+    """
+    Group semantically coupled Markdown blocks into indivisible units using
+    purely structural Markdown cues (zero hardcoded phrases):
+      1. Any `subheading` (H2/H3) stays attached to the content block(s) after it.
+      2. A `paragraph` that introduces a `callout` (or ends with ':' before a
+         short bullet list) stays attached to that `callout` and its following
+         short bullet list (`<= 5` items)—so an activity prompt + SMS/WhatsApp
+         box + command keywords always stay on the same slide.
+      3. A `callout` followed immediately by a short bullet list (`<= 5` items)
+         stays grouped with that list.
+    """
+    if not blocks:
+        return []
+
+    units: List[List[Dict]] = []
+    i = 0
+    n = len(blocks)
+
+    while i < n:
+        unit = [blocks[i]]
+        i += 1
+
+        # Keep extending `unit` while structural keep-with-next rules apply
+        while i < n:
+            prev = unit[-1]
+            nxt = blocks[i]
+
+            # Rule 1: Subheading always attaches to the block immediately following it
+            if prev["type"] == "subheading":
+                unit.append(nxt)
+                i += 1
+                continue
+
+            # Rule 2: A paragraph introducing a callout card, or a paragraph ending
+            # with ':' / '?' directly introducing a short bullet list (<= 5 items)
+            if prev["type"] == "paragraph":
+                if nxt["type"] == "callout":
+                    unit.append(nxt)
+                    i += 1
+                    continue
+                if nxt["type"] == "bullets" and len(nxt["items"]) <= 5:
+                    plain_prev = strip_md_inline(prev["text"])
+                    if plain_prev.endswith((":", "?")) or len(plain_prev) <= 140:
+                        unit.append(nxt)
+                        i += 1
+                        continue
+
+            # Rule 3: A callout card followed by a short list of commands/steps (<= 5 items)
+            if prev["type"] == "callout" and nxt["type"] == "bullets" and len(nxt["items"]) <= 5:
+                unit.append(nxt)
+                i += 1
+                continue
+
+            break
+
+        units.append(unit)
+
+    return units
+
+
+def split_blocks_into_slide_pages(
+    blocks: List[Dict],
+    first_page_width: float,
+    cont_page_width: float,
+    body_font_pt: float,
+    compact: bool,
+    max_h: float,
+) -> List[List[Dict]]:
+    """
+    Partition `blocks` into slide-sized pages before rendering:
+      - Keeps atomic instructional units (`subheading` + `paragraph` + `callout` +
+        short `bullets`) together on the same slide whenever the unit fits on a
+        single slide.
+      - Prefers splitting right before an `H2` (`level == 2`) subheading when the
+        current slide is already >= 55% full so pages divide at clean section breaks.
+    """
+    if not blocks:
+        return [[]]
+
+    units = group_atomic_markdown_units(blocks)
+    pages: List[List[Dict]] = []
+    curr_page: List[Dict] = []
+    curr_h = 0.0
+
+    for unit in units:
+        w = first_page_width if len(pages) == 0 else cont_page_width
+        unit_h = estimate_blocks_total_height(unit, w, body_font_pt, compact=compact)
+        inter_gap = (0.06 if compact else 0.09) if curr_page else 0.0
+
+        starts_with_h2 = (
+            unit[0]["type"] == "subheading" and unit[0].get("level", 2) == 2
+        )
+
+        # Split before this unit if it overflows the slide, OR if a new H2 section
+        # starts after the slide is already well-populated (>= 58% full)
+        should_break = False
+        if curr_page:
+            if curr_h + inter_gap + unit_h > max_h:
+                should_break = True
+            elif starts_with_h2 and curr_h >= max_h * 0.58:
+                should_break = True
+
+        if should_break:
+            pages.append(curr_page)
+            curr_page = []
+            curr_h = 0.0
+            w = cont_page_width
+            unit_h = estimate_blocks_total_height(unit, w, body_font_pt, compact=compact)
+            inter_gap = 0.0
+
+        curr_page.extend(unit)
+        curr_h += inter_gap + unit_h
+
+    if curr_page:
+        pages.append(curr_page)
+
+    return pages
+
+
+def classify_image_layout(blocks: List[Dict], non_images: List[Dict], body_font_pt: float) -> str:
+    """
+    Determine image placement based on text volume on the slide:
+      - Short caption (<= 1 bullet, <= 150 chars, <= 0.65" tall): stack ABOVE or BELOW text.
+      - Substantial text/bullets/table: place image on the RIGHT with text on the left.
+    """
+    if not non_images:
+        return "top"
+
+    has_table = any(b["type"] == "table" for b in non_images)
+    has_subheading = any(b["type"] == "subheading" for b in non_images)
+    total_bullets = sum(len(b["items"]) for b in non_images if b["type"] == "bullets")
+
+    plain_chunks = []
+    for b in non_images:
+        if b["type"] in ("paragraph", "callout", "subheading"):
+            plain_chunks.append(strip_md_inline(b["text"]))
+        elif b["type"] == "bullets":
+            plain_chunks.extend(strip_md_inline(txt) for _, txt in b["items"])
+    total_chars = sum(len(c) for c in plain_chunks)
+    est_full_h = estimate_blocks_total_height(non_images, FULL_CONTENT_WIDTH, body_font_pt, compact=False)
+
+    is_short_caption = (
+        not has_table
+        and not has_subheading
+        and total_bullets <= 1
+        and total_chars <= 150
+        and est_full_h <= 0.65
+    )
+    if not is_short_caption:
+        return "right"
+
+    first_img_idx = next((i for i, b in enumerate(blocks) if b["type"] == "image"), 0)
+    first_txt_idx = next((i for i, b in enumerate(blocks) if b["type"] != "image"), 1)
+    return "top" if first_img_idx < first_txt_idx else "bottom"
+
+
 def build_content_slides(
     prs: Presentation,
     using_template: bool,
@@ -946,14 +1283,15 @@ def build_content_slides(
     docs_dir: Path,
     md_rel_path: str,
     html_slides: List[Dict],
-    body_font_pt: float = 12.5,
-    min_font_pt: float = 10.0,
+    body_font_pt: float = 13.5,
+    min_font_pt: float = 11.0,
 ) -> int:
     """
-    Build one or more content slides from `blocks`, automatically auto-fitting
-    font size down to `min_font_pt` first so sections stay on a single slide
-    whenever reasonably possible, and only splitting onto `(Cont.)` slides
-    when vertical content genuinely exceeds the slide height.
+    Build one or more content slides from `blocks`:
+      1. Scales font size up on sparse slides and down to `min_font_pt` on dense slides.
+      2. If content still exceeds one slide at `min_font_pt`, proactively splits across
+         `(Cont.)` slides at natural Markdown boundaries while keeping instructional
+         sequences together.
     """
     images = [b for b in blocks if b["type"] == "image"]
     non_images = [b for b in blocks if b["type"] != "image"]
@@ -968,132 +1306,188 @@ def build_content_slides(
             img_path = candidate
             img_width_px = images[0].get("width_px")
 
-    content_width = SPLIT_CONTENT_WIDTH if has_image else FULL_CONTENT_WIDTH
-    chosen_font_pt, compact_mode = choose_best_fit_for_section(
-        non_images, content_width, body_font_pt, min_font_pt
+    image_layout = classify_image_layout(blocks, non_images, body_font_pt) if has_image else "none"
+    avail_h = USABLE_CONTENT_H * 0.92
+
+    if image_layout == "right":
+        first_width = SPLIT_CONTENT_WIDTH
+        chosen_font_pt, compact_mode, fits_single = choose_best_fit_for_section(
+            non_images, first_width, body_font_pt, min_font_pt, available_h=avail_h
+        )
+    elif image_layout in ("top", "bottom"):
+        first_width = FULL_CONTENT_WIDTH
+        chosen_font_pt = max(body_font_pt, 15.0)
+        compact_mode = False
+        fits_single = True
+    else:
+        first_width = FULL_CONTENT_WIDTH
+        chosen_font_pt, compact_mode, fits_single = choose_best_fit_for_section(
+            non_images, first_width, body_font_pt, min_font_pt, available_h=avail_h
+        )
+
+    if not fits_single:
+        chosen_font_pt = round(max(min_font_pt + 0.5, (body_font_pt + min_font_pt) / 2.0), 2)
+        compact_mode = True
+
+    prepared_blocks = expand_splittable_blocks(
+        non_images, first_width, chosen_font_pt, compact=compact_mode, max_h=avail_h
     )
-    sub_font_pt = max(9.0, chosen_font_pt - 1.0)
-    prepared_blocks = expand_splittable_blocks(non_images, content_width, chosen_font_pt, compact=compact_mode)
+    pages = split_blocks_into_slide_pages(
+        prepared_blocks,
+        first_page_width=first_width,
+        cont_page_width=FULL_CONTENT_WIDTH,
+        body_font_pt=chosen_font_pt,
+        compact=compact_mode,
+        max_h=avail_h,
+    )
+
+    stacked_text_top = CONTENT_TOP_START
+    stacked_img_top = 1.06
+    stacked_img_max_h = 3.15
+    if image_layout in ("top", "bottom") and non_images:
+        txt_h = max(0.45, estimate_blocks_total_height(pages[0], first_width, chosen_font_pt, compact=False) + 0.08)
+        if image_layout == "top":
+            stacked_img_top = 1.05
+            stacked_img_max_h = max(2.40, MAX_CONTENT_BOTTOM - stacked_img_top - txt_h - 0.14)
+            stacked_text_top = stacked_img_top + stacked_img_max_h + 0.10
+        else:
+            stacked_text_top = 1.04
+            stacked_img_top = stacked_text_top + txt_h + 0.10
+            stacked_img_max_h = max(2.40, MAX_CONTENT_BOTTOM - stacked_img_top)
 
     slide_num = start_slide_num
-    part_idx = 1
 
-    def open_slide(part_number: int, include_image: bool):
-        title_for_slide = slide_title if part_number == 1 else f"{strip_md_inline(slide_title)} (Cont.)"
-        s = create_clean_slide(prs, using_template, slide_num, is_cover=False)
-        set_slide_title(s, title_for_slide, using_template)
-        if include_image and img_path is not None:
-            add_picture_fit(
-                s,
-                img_path,
-                left=IMAGE_RIGHT_LEFT,
-                top=1.18,
-                max_w=IMAGE_RIGHT_MAX_W,
-                max_h=IMAGE_RIGHT_MAX_H,
-                width_px_hint=img_width_px,
+    for part_idx, page_blocks in enumerate(pages, start=1):
+        include_image = (part_idx == 1) and has_image
+        cur_layout = image_layout if include_image else "none"
+        page_width = first_width if include_image else FULL_CONTENT_WIDTH
+
+        if len(pages) > 1:
+            page_font_pt, page_compact, _ = choose_best_fit_for_section(
+                page_blocks, page_width, body_font_pt, min_font_pt, available_h=avail_h
             )
+        else:
+            page_font_pt, page_compact = chosen_font_pt, compact_mode
+
+        sub_font_pt = max(9.5, page_font_pt - 1.0)
+        title_for_slide = slide_title if part_idx == 1 else f"{strip_md_inline(slide_title)} (Cont.)"
+
+        slide = create_clean_slide(prs, using_template, slide_num, is_cover=False)
+        set_slide_title(slide, title_for_slide, using_template)
+
+        if include_image and img_path is not None:
+            if cur_layout == "right":
+                add_picture_fit(
+                    slide,
+                    img_path,
+                    left=IMAGE_RIGHT_LEFT,
+                    top=IMAGE_RIGHT_TOP,
+                    max_w=IMAGE_RIGHT_MAX_W,
+                    max_h=IMAGE_RIGHT_MAX_H,
+                    width_px_hint=img_width_px,
+                    respect_width_hint=True,
+                )
+            elif cur_layout in ("top", "bottom"):
+                add_picture_fit(
+                    slide,
+                    img_path,
+                    left=CONTENT_LEFT,
+                    top=stacked_img_top,
+                    max_w=FULL_CONTENT_WIDTH,
+                    max_h=stacked_img_max_h,
+                    width_px_hint=img_width_px,
+                    respect_width_hint=False,
+                )
+
+        page_est_h = estimate_blocks_total_height(page_blocks, page_width, page_font_pt, compact=page_compact)
+        fill_ratio = round(min(1.0, page_est_h / USABLE_CONTENT_H), 3)
+
         html_rec = {
             "type": "content",
             "num": slide_num,
             "title": strip_md_inline(title_for_slide),
             "blocks": [],
             "image": img_path if include_image else None,
-            "font_pt": chosen_font_pt,
+            "image_layout": cur_layout,
+            "font_pt": page_font_pt,
+            "fill_ratio": fill_ratio,
         }
         html_slides.append(html_rec)
-        return s, html_rec
 
-    slide, current_html = open_slide(part_idx, has_image)
-    cursor_top = CONTENT_TOP_START
+        cursor_top = stacked_text_top if cur_layout in ("top", "bottom") else CONTENT_TOP_START
+        center_stacked_text = cur_layout in ("top", "bottom")
 
-    for block in prepared_blocks:
-        if block["type"] == "table":
-            est_h = estimate_table_height_in(block["rows"], content_width, chosen_font_pt, compact=compact_mode)
-            gap = 0.05 if compact_mode else 0.08
-        elif block["type"] == "callout":
-            est_h = estimate_text_height_in(
-                block["text"], content_width - 0.24, chosen_font_pt + 0.5, is_bullet=False, compact=compact_mode
-            ) + 0.12
-            gap = 0.05 if compact_mode else 0.07
-        elif block["type"] == "paragraph":
-            est_h = estimate_text_height_in(
-                block["text"], content_width, chosen_font_pt, is_bullet=False, compact=compact_mode
-            )
-            gap = 0.04 if compact_mode else 0.06
-        elif block["type"] == "bullets":
-            est_h = sum(
-                estimate_text_height_in(
-                    btxt,
-                    content_width,
-                    chosen_font_pt if lvl == 0 else sub_font_pt,
-                    is_bullet=True,
-                    compact=compact_mode,
+        for b_idx, block in enumerate(page_blocks):
+            if block["type"] == "subheading" and b_idx > 0 and cursor_top > CONTENT_TOP_START + 0.05:
+                cursor_top += 0.05
+
+            est_h, gap = estimate_single_block_height(block, page_width, page_font_pt, compact=page_compact)
+            if cursor_top >= MAX_CONTENT_BOTTOM - 0.08:
+                break
+            render_h = min(est_h, MAX_CONTENT_BOTTOM - cursor_top)
+
+            if block["type"] == "table":
+                render_styled_table(
+                    slide, block["rows"], CONTENT_LEFT, cursor_top, page_width, render_h, page_font_pt, compact=page_compact
                 )
-                for lvl, btxt in block["items"]
-            )
-            gap = 0.04 if compact_mode else 0.06
-        else:
-            continue
-
-        # Start a new continuation slide only if this block genuinely overflows the bottom margin
-        if cursor_top > CONTENT_TOP_START + 0.05 and (cursor_top + est_h > MAX_CONTENT_BOTTOM):
-            slide_num += 1
-            part_idx += 1
-            slide, current_html = open_slide(part_idx, include_image=False)
-            cursor_top = CONTENT_TOP_START
-
-        render_h = min(est_h, MAX_CONTENT_BOTTOM - cursor_top)
-
-        if block["type"] == "table":
-            render_styled_table(
-                slide, block["rows"], CONTENT_LEFT, cursor_top, content_width, render_h, chosen_font_pt, compact=compact_mode
-            )
-        elif block["type"] == "callout":
-            card = slide.shapes.add_shape(
-                MSO_SHAPE.ROUNDED_RECTANGLE, Inches(CONTENT_LEFT), Inches(cursor_top), Inches(content_width), Inches(render_h)
-            )
-            card.adjustments[0] = 0.08
-            card.fill.solid()
-            card.fill.fore_color.rgb = COLOR_CARD_BG
-            card.line.fill.background()
-            tf = card.text_frame
-            tf.word_wrap = True
-            tf.vertical_anchor = MSO_ANCHOR.MIDDLE
-            tf.margin_left = Inches(0.14)
-            tf.margin_right = Inches(0.14)
-            p = tf.paragraphs[0]
-            p.alignment = PP_ALIGN.CENTER
-            add_formatted_runs(p, block["text"], base_size_pt=chosen_font_pt + 0.5, base_color=COLOR_DARK)
-        elif block["type"] == "paragraph":
-            tb = slide.shapes.add_textbox(Inches(CONTENT_LEFT), Inches(cursor_top), Inches(content_width), Inches(render_h))
-            tf = tb.text_frame
-            tf.word_wrap = True
-            tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
-            p = tf.paragraphs[0]
-            p.alignment = PP_ALIGN.LEFT
-            add_formatted_runs(p, block["text"], base_size_pt=chosen_font_pt, base_color=COLOR_DARK)
-        elif block["type"] == "bullets":
-            tb = slide.shapes.add_textbox(Inches(CONTENT_LEFT), Inches(cursor_top), Inches(content_width), Inches(render_h))
-            tf = tb.text_frame
-            tf.word_wrap = True
-            tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
-            for idx_b, (lvl, btext) in enumerate(block["items"]):
-                p = tf.paragraphs[0] if idx_b == 0 else tf.add_paragraph()
+            elif block["type"] == "callout":
+                card = slide.shapes.add_shape(
+                    MSO_SHAPE.ROUNDED_RECTANGLE, Inches(CONTENT_LEFT), Inches(cursor_top), Inches(page_width), Inches(render_h)
+                )
+                card.adjustments[0] = 0.08
+                card.fill.solid()
+                card.fill.fore_color.rgb = COLOR_CARD_BG
+                card.line.fill.background()
+                tf = card.text_frame
+                tf.word_wrap = True
+                tf.vertical_anchor = MSO_ANCHOR.MIDDLE
+                tf.margin_left = Inches(0.14)
+                tf.margin_right = Inches(0.14)
+                p = tf.paragraphs[0]
+                p.alignment = PP_ALIGN.CENTER
+                add_formatted_runs(p, block["text"], base_size_pt=page_font_pt + 0.5, base_color=COLOR_DARK)
+            elif block["type"] == "subheading":
+                tb = slide.shapes.add_textbox(Inches(CONTENT_LEFT), Inches(cursor_top), Inches(page_width), Inches(render_h))
+                tf = tb.text_frame
+                tf.word_wrap = True
+                tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
+                p = tf.paragraphs[0]
                 p.alignment = PP_ALIGN.LEFT
-                p.space_after = Pt(2.5 if compact_mode else 4.0)
-                set_bullet_xml(p, level=lvl)
                 add_formatted_runs(
-                    p, btext, base_size_pt=chosen_font_pt if lvl == 0 else sub_font_pt, base_color=COLOR_DARK
+                    p, block["text"], base_size_pt=page_font_pt + 1.5, base_color=COLOR_CRIMSON, base_bold=True
                 )
+            elif block["type"] == "paragraph":
+                tb = slide.shapes.add_textbox(Inches(CONTENT_LEFT), Inches(cursor_top), Inches(page_width), Inches(render_h))
+                tf = tb.text_frame
+                tf.word_wrap = True
+                tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
+                p = tf.paragraphs[0]
+                p.alignment = PP_ALIGN.CENTER if center_stacked_text else PP_ALIGN.LEFT
+                add_formatted_runs(p, block["text"], base_size_pt=page_font_pt, base_color=COLOR_DARK)
+            elif block["type"] == "bullets":
+                tb = slide.shapes.add_textbox(Inches(CONTENT_LEFT), Inches(cursor_top), Inches(page_width), Inches(render_h))
+                tf = tb.text_frame
+                tf.word_wrap = True
+                tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
+                for idx_b, (lvl, btext) in enumerate(block["items"]):
+                    p = tf.paragraphs[0] if idx_b == 0 else tf.add_paragraph()
+                    p.alignment = PP_ALIGN.LEFT
+                    p.space_after = Pt(3.0 if page_compact else 4.5)
+                    set_bullet_xml(p, level=lvl)
+                    add_formatted_runs(
+                        p, btext, base_size_pt=page_font_pt if lvl == 0 else sub_font_pt, base_color=COLOR_DARK
+                    )
 
-        current_html["blocks"].append(block)
-        cursor_top += render_h + gap
+            html_rec["blocks"].append(block)
+            cursor_top += render_h + gap
 
-    return slide_num + 1
+        slide_num += 1
+
+    return slide_num
 
 
 # ---------------------------------------------------------------------------
-# HTML Presentation Builder (Visual Match + Live Streamlit Iframes)
+# HTML Presentation Builder (Visual Match + Live Streamlit Iframes + Print CSS)
 # ---------------------------------------------------------------------------
 def image_to_data_uri(img_path: Optional[Path]) -> str:
     """Encode local PNG/JPG into a self-contained base64 data URI for the HTML deck."""
@@ -1105,13 +1499,13 @@ def image_to_data_uri(img_path: Optional[Path]) -> str:
     return f"data:{mime};base64,{b64}"
 
 
-def render_html_deck(html_slides: List[Dict], site_name: str, output_html_path: Path, body_font_pt: float = 12.5):
-    """Generate a single-file 16:9 HTML slide deck with live Streamlit iframes."""
+def render_html_deck(html_slides: List[Dict], site_name: str, output_html_path: Path, body_font_pt: float = 13.5):
+    """Generate a single-file 16:9 HTML slide deck matching PowerPoint's exact typography & canvas fill."""
     total = len(html_slides)
     rendered_cards: List[str] = []
-    default_scale = body_font_pt / 12.5
-    body_vw = round(1.22 * default_scale, 3)
-    body_max_rem = round(1.04 * default_scale, 3)
+    default_scale = body_font_pt / 13.5
+    body_vw = round(2.05 * default_scale, 3)
+    body_max_rem = round(1.55 * default_scale, 3)
 
     for idx, s in enumerate(html_slides):
         active_cls = " active" if idx == 0 else ""
@@ -1167,12 +1561,19 @@ def render_html_deck(html_slides: List[Dict], site_name: str, output_html_path: 
                 """
             else:
                 slide_font_pt = s.get("font_pt", body_font_pt)
-                slide_scale = round(slide_font_pt / body_font_pt, 3) if body_font_pt else 1.0
-                scale_style = f' style="--slide-scale: {slide_scale};"' if abs(slide_scale - 1.0) > 0.01 else ""
+                fill_ratio = s.get("fill_ratio", 0.72)
+                slide_scale = max(0.92, slide_font_pt / body_font_pt) if body_font_pt else 1.0
+                if fill_ratio < 0.45:
+                    slide_scale = min(1.20, slide_scale * 1.12)
+
+                slide_scale = round(slide_scale, 3)
+                scale_style = f' style="--slide-scale: {slide_scale};"'
 
                 blocks_html: List[str] = []
                 for b in s.get("blocks", []):
-                    if b["type"] == "paragraph":
+                    if b["type"] == "subheading":
+                        blocks_html.append(f'<h3 class="body-subheading">{md_inline_to_html(b["text"])}</h3>')
+                    elif b["type"] == "paragraph":
                         blocks_html.append(f'<p class="body-para">{md_inline_to_html(b["text"])}</p>')
                     elif b["type"] == "callout":
                         blocks_html.append(f'<div class="inline-callout">{md_inline_to_html(b["text"])}</div>')
@@ -1184,17 +1585,38 @@ def render_html_deck(html_slides: List[Dict], site_name: str, output_html_path: 
                         blocks_html.append(f'<ul class="body-list">{"".join(lis)}</ul>')
                     elif b["type"] == "table":
                         rows = b["rows"]
+                        col_widths = compute_table_col_widths(rows, FULL_CONTENT_WIDTH)
+                        col_tags = "".join(
+                            f'<col style="width: {round((cw / FULL_CONTENT_WIDTH) * 100, 1)}%;">'
+                            for cw in col_widths
+                        )
                         ths = "".join(f"<th>{md_inline_to_html(c)}</th>" for c in rows[0])
                         trs = []
                         for r in rows[1:]:
                             tds = "".join(f"<td>{md_inline_to_html(c)}</td>" for c in r)
                             trs.append(f"<tr>{tds}</tr>")
                         blocks_html.append(
-                            f'<table class="styled-table"><thead><tr>{ths}</tr></thead><tbody>{"".join(trs)}</tbody></table>'
+                            f'<table class="styled-table"><colgroup>{col_tags}</colgroup>'
+                            f'<thead><tr>{ths}</tr></thead><tbody>{"".join(trs)}</tbody></table>'
                         )
 
                 img_uri = image_to_data_uri(s.get("image"))
-                if img_uri:
+                img_layout = s.get("image_layout", "right")
+                if img_uri and img_layout == "top":
+                    body_html = f"""
+                    <div class="slide-body stacked-top"{scale_style}>
+                      <div class="stacked-image"><img src="{img_uri}" alt="Slide visual"></div>
+                      <div class="stacked-caption">{''.join(blocks_html)}</div>
+                    </div>
+                    """
+                elif img_uri and img_layout == "bottom":
+                    body_html = f"""
+                    <div class="slide-body stacked-bottom"{scale_style}>
+                      <div class="stacked-caption">{''.join(blocks_html)}</div>
+                      <div class="stacked-image"><img src="{img_uri}" alt="Slide visual"></div>
+                    </div>
+                    """
+                elif img_uri:
                     body_html = f"""
                     <div class="slide-body split-layout"{scale_style}>
                       <div class="content-col">{''.join(blocks_html)}</div>
@@ -1304,7 +1726,7 @@ def render_html_deck(html_slides: List[Dict], site_name: str, output_html_path: 
   }}
   .slide {{
     position: relative;
-    width: min(94vw, 1200px);
+    width: min(94vw, 1360px);
     aspect-ratio: 16 / 9;
     background: #ffffff;
     box-shadow: 0 18px 45px rgba(0, 0, 0, 0.45);
@@ -1331,7 +1753,7 @@ def render_html_deck(html_slides: List[Dict], site_name: str, output_html_path: 
     position: absolute; left: 5.5%; top: 2.2%; right: 11%; height: 12%;
     display: flex; align-items: center;
     color: #ffffff;
-    font-size: clamp(1.05rem, 2.05vw, 1.65rem);
+    font-size: clamp(1.15rem, 2.25vw, 1.80rem);
     font-weight: 400;
     line-height: 1.2;
   }}
@@ -1358,66 +1780,86 @@ def render_html_deck(html_slides: List[Dict], site_name: str, output_html_path: 
   .cover-text {{ flex: 1; text-align: center; padding: 0 1rem; }}
   .cover-text h1 {{
     margin: 0; font-weight: 400; color: var(--dark);
-    font-size: clamp(1.25rem, 2.4vw, 2.05rem); line-height: 1.3;
+    font-size: clamp(1.35rem, 2.6vw, 2.2rem); line-height: 1.3;
   }}
   .cover-subtitle {{
     margin-top: 1rem; color: var(--crimson); font-weight: 700;
-    font-size: clamp(0.85rem, 1.3vw, 1.12rem);
+    font-size: clamp(0.95rem, 1.45vw, 1.25rem);
   }}
   /* Content Slides */
   .slide-body {{
     position: absolute;
-    left: 5.2%; top: 18.2%; right: 4.8%; bottom: 7.2%;
+    left: 5.2%; top: 18.2%; right: 4.8%; bottom: 8.5%;
     display: flex; flex-direction: column;
     overflow: hidden;
   }}
   .slide-body.split-layout {{
     flex-direction: row; gap: 2.2%; align-items: flex-start;
   }}
+  .slide-body.stacked-top,
+  .slide-body.stacked-bottom {{
+    flex-direction: column; align-items: center; justify-content: center; gap: 0.75rem;
+  }}
+  .stacked-image {{
+    flex: 1 1 auto; min-height: 0; width: 100%;
+    display: flex; align-items: center; justify-content: center;
+  }}
+  .stacked-image img {{ max-width: 100%; max-height: 100%; object-fit: contain; }}
+  .stacked-caption {{ flex: 0 0 auto; width: 100%; text-align: center; }}
+  .stacked-caption .body-para {{ margin-bottom: 0; }}
   .content-col {{ flex: 1; min-width: 0; }}
   .image-col {{
-    flex: 0 0 34%; height: 95%;
+    flex: 0 0 34%; height: 92%;
     display: flex; align-items: center; justify-content: center;
   }}
   .image-col img {{ max-width: 100%; max-height: 100%; object-fit: contain; }}
-  .body-para {{
-    margin: 0 0 calc(0.45rem * var(--slide-scale)) 0;
-    font-size: calc(clamp(0.75rem, {body_vw}vw, {body_max_rem}rem) * var(--slide-scale));
+  .body-subheading {{
+    margin: calc(0.65rem * var(--slide-scale)) 0 calc(0.42rem * var(--slide-scale)) 0;
+    color: var(--crimson);
+    font-weight: 700;
+    font-size: calc(clamp(1.12rem, {round(body_vw * 1.12, 3)}vw, {round(body_max_rem * 1.12, 3)}rem) * var(--slide-scale));
     line-height: 1.35;
+  }}
+  .body-subheading:first-child {{ margin-top: 0; }}
+  .body-para {{
+    margin: 0 0 calc(0.75rem * var(--slide-scale)) 0;
+    font-size: calc(clamp(1.08rem, {body_vw}vw, {body_max_rem}rem) * var(--slide-scale));
+    line-height: 1.48;
   }}
   .inline-callout {{
     background: var(--card-bg);
     border-radius: 8px;
-    padding: calc(0.45rem * var(--slide-scale)) 0.85rem;
-    margin: 0 0 calc(0.45rem * var(--slide-scale)) 0;
+    padding: calc(0.65rem * var(--slide-scale)) 1rem;
+    margin: 0 0 calc(0.75rem * var(--slide-scale)) 0;
     text-align: center;
-    font-size: calc(clamp(0.80rem, {round(body_vw * 1.06, 3)}vw, {round(body_max_rem * 1.06, 3)}rem) * var(--slide-scale));
+    font-size: calc(clamp(1.10rem, {round(body_vw * 1.05, 3)}vw, {round(body_max_rem * 1.05, 3)}rem) * var(--slide-scale));
+    line-height: 1.45;
   }}
   .body-list {{
-    margin: 0 0 calc(0.45rem * var(--slide-scale)) 1.30rem; padding: 0;
-    font-size: calc(clamp(0.75rem, {body_vw}vw, {body_max_rem}rem) * var(--slide-scale));
-    line-height: 1.34;
+    margin: 0 0 calc(0.80rem * var(--slide-scale)) 1.45rem; padding: 0;
+    font-size: calc(clamp(1.08rem, {body_vw}vw, {body_max_rem}rem) * var(--slide-scale));
+    line-height: 1.48;
   }}
-  .body-list li {{ margin-bottom: calc(0.30rem * var(--slide-scale)); }}
+  .body-list li {{ margin-bottom: calc(0.50rem * var(--slide-scale)); }}
   .body-list li.sub-bullet {{
-    margin-left: 1.20rem;
-    font-size: calc(clamp(0.70rem, {round(body_vw * 0.92, 3)}vw, {round(body_max_rem * 0.92, 3)}rem) * var(--slide-scale));
+    margin-left: 1.25rem;
+    font-size: calc(clamp(0.98rem, {round(body_vw * 0.92, 3)}vw, {round(body_max_rem * 0.92, 3)}rem) * var(--slide-scale));
   }}
   .inline-code {{ color: var(--crimson); font-weight: 700; font-family: inherit; }}
   a {{ color: var(--link); text-decoration: none; font-weight: 600; }}
   a:hover {{ text-decoration: underline; }}
   /* Tables */
   .styled-table {{
-    width: 100%; border-collapse: collapse; margin-bottom: 0.45rem;
-    font-size: calc(clamp(0.68rem, {round(body_vw * 0.86, 3)}vw, {round(body_max_rem * 0.88, 3)}rem) * var(--slide-scale));
+    width: 100%; border-collapse: collapse; margin-bottom: calc(0.70rem * var(--slide-scale));
+    font-size: calc(clamp(0.94rem, {round(body_vw * 0.86, 3)}vw, {round(body_max_rem * 0.88, 3)}rem) * var(--slide-scale));
   }}
   .styled-table th {{
     background: var(--crimson); color: #ffffff; text-align: left;
-    padding: calc(0.34rem * var(--slide-scale)) 0.48rem; border: 1px solid var(--crimson);
+    padding: calc(0.45rem * var(--slide-scale)) 0.60rem; border: 1px solid var(--crimson);
   }}
   .styled-table td {{
-    padding: calc(0.30rem * var(--slide-scale)) 0.48rem; border: 1px solid var(--border);
-    vertical-align: middle; line-height: 1.28;
+    padding: calc(0.42rem * var(--slide-scale)) 0.60rem; border: 1px solid var(--border);
+    vertical-align: middle; line-height: 1.36;
   }}
   .styled-table tbody tr:nth-child(odd) {{ background: var(--alt-row); }}
   .styled-table tbody tr:nth-child(even) {{ background: #ffffff; }}
@@ -1444,6 +1886,23 @@ def render_html_deck(html_slides: List[Dict], site_name: str, output_html_path: 
   .streamlit-footer {{
     text-align: right; padding-top: 0.35rem;
     font-size: clamp(0.68rem, 0.92vw, 0.82rem);
+  }}
+  /* Print / PDF Export: enforce page break after every slide */
+  @media print {{
+    body {{ background: #ffffff; }}
+    .toolbar {{ display: none; }}
+    main.deck-stage {{ display: block; padding: 0; }}
+    .slide {{
+      display: block !important;
+      width: 100%;
+      box-shadow: none;
+      page-break-after: always;
+      break-after: page;
+    }}
+    .slide:last-child {{
+      page-break-after: auto;
+      break-after: auto;
+    }}
   }}
 </style>
 </head>
@@ -1489,6 +1948,38 @@ def render_html_deck(html_slides: List[Dict], site_name: str, output_html_path: 
           e.preventDefault(); show(current - 1);
         }}
       }});
+
+      function fitSlideBodies() {{
+        document.querySelectorAll('.slide-body').forEach((body) => {{
+          if (body.classList.contains('streamlit-body')) return;
+          const slide = body.closest('.slide');
+          const prevDisplay = slide.style.display;
+          slide.style.display = 'block';
+          let scale = parseFloat(body.style.getPropertyValue('--slide-scale')) || 1.0;
+
+          while (body.scrollHeight > body.clientHeight + 2 && scale > 0.86) {{
+            scale = Math.round((scale - 0.02) * 1000) / 1000;
+            body.style.setProperty('--slide-scale', scale);
+          }}
+
+          const inner = body.querySelector('.content-col');
+          if (inner && !body.classList.contains('stacked-top') && !body.classList.contains('stacked-bottom')) {{
+            while (inner.offsetHeight < body.clientHeight * 0.56 && scale < 1.24) {{
+              const nextScale = Math.round((scale + 0.025) * 1000) / 1000;
+              body.style.setProperty('--slide-scale', nextScale);
+              if (body.scrollHeight > body.clientHeight + 2) {{
+                body.style.setProperty('--slide-scale', scale);
+                break;
+              }}
+              scale = nextScale;
+            }}
+          }}
+
+          slide.style.display = prevDisplay;
+        }});
+      }}
+      window.addEventListener('load', fitSlideBodies);
+      window.addEventListener('resize', fitSlideBodies);
     }})();
   </script>
 </body>
@@ -1551,13 +2042,7 @@ def extract_cover_hero_image(
     rel_md: str,
     cover_image_override: Optional[str] = None,
 ) -> Tuple[Optional[Path], Optional[int]]:
-    """
-    Determine the Title/Cover slide image:
-      1. If --cover-image is explicitly passed, use that.
-      2. Otherwise, pick the FIRST image found in index.md (Markdown or HTML <img>)
-         and remove that image block from index.md so it doesn't repeat on Slide 2.
-      3. Fallback to cover.png / hero.png / evacuated.png if index.md has no image.
-    """
+    """Determine the Title/Cover slide image from --cover-image, index.md, or fallback assets."""
     if cover_image_override:
         p = Path(cover_image_override)
         if p.exists():
@@ -1590,29 +2075,31 @@ def convert_zip_to_pptx_and_html(
     output_html: Optional[str] = None,
     template_pptx: Optional[str] = None,
     capture_live: bool = False,
-    body_font_pt: float = 12.5,
-    min_font_pt: float = 10.0,
+    body_font_pt: float = 13.5,
+    min_font_pt: float = 11.0,
     cover_image: Optional[str] = None,
 ):
     tmp_dir = tempfile.mkdtemp(prefix="gh_md_to_pptx_")
     try:
         _, docs_dir, mkdocs_path = extract_zip_and_locate_project(zip_path, tmp_dir)
-        site_name, nav_files = load_mkdocs_config(mkdocs_path, docs_dir)
+        site_name, nav_entries = load_mkdocs_config(mkdocs_path, docs_dir)
         prs, using_template = initialize_presentation(template_pptx)
 
         parsed_pages: List[Tuple[str, Dict]] = []
-        for rel_md in nav_files:
+        for nav_label, rel_md in nav_entries:
             md_path = docs_dir / rel_md
             if not md_path.exists():
                 continue
-            parsed = parse_markdown_sections(md_path.read_text(encoding="utf-8", errors="replace"))
+            parsed = parse_markdown_sections(
+                md_path.read_text(encoding="utf-8", errors="replace"),
+                fallback_title=nav_label,
+            )
             parsed_pages.append((rel_md, parsed))
 
         slide_counter = 1
         html_slides: List[Dict] = []
 
         for idx, (rel_md, parsed) in enumerate(parsed_pages):
-            # 1. Cover slide from index.md + mkdocs.yml site_name
             if idx == 0 and Path(rel_md).name.lower() == "index.md":
                 hero_img, hero_w_px = extract_cover_hero_image(parsed, docs_dir, rel_md, cover_image)
 
@@ -1635,7 +2122,7 @@ def convert_zip_to_pptx_and_html(
                         prs,
                         using_template,
                         slide_counter,
-                        parsed["page_title"],
+                        first_sec["title"] or parsed["page_title"],
                         remaining_blocks,
                         docs_dir,
                         rel_md,
@@ -1645,21 +2132,21 @@ def convert_zip_to_pptx_and_html(
                     )
 
                 for extra_sec in parsed["sections"][1:]:
-                    slide_counter = build_content_slides(
-                        prs,
-                        using_template,
-                        slide_counter,
-                        extra_sec["title"],
-                        extra_sec["blocks"],
-                        docs_dir,
-                        rel_md,
-                        html_slides,
-                        body_font_pt=body_font_pt,
-                        min_font_pt=min_font_pt,
-                    )
+                    if extra_sec["blocks"]:
+                        slide_counter = build_content_slides(
+                            prs,
+                            using_template,
+                            slide_counter,
+                            extra_sec["title"] or parsed["page_title"],
+                            extra_sec["blocks"],
+                            docs_dir,
+                            rel_md,
+                            html_slides,
+                            body_font_pt=body_font_pt,
+                            min_font_pt=min_font_pt,
+                        )
                 continue
 
-            # 2. Results page (*_2.md with Streamlit <iframe>)
             if parsed["iframe_url"]:
                 shot = find_screenshot_for_md(rel_md, docs_dir)
                 if capture_live:
@@ -1675,7 +2162,6 @@ def convert_zip_to_pptx_and_html(
                 slide_counter += 1
                 continue
 
-            # 3. Standard content sections
             for sec in parsed["sections"]:
                 if sec["blocks"]:
                     slide_counter = build_content_slides(
@@ -1710,7 +2196,12 @@ def main():
         description="Convert a GitHub.io / MkDocs Markdown ZIP into a PowerPoint deck and matching live HTML presentation."
     )
     parser.add_argument("zip_file", help="Path to the GitHub.io / MkDocs .zip file (e.g., hoopavalley.zip)")
-    parser.add_argument("-o", "--output", default="HoopaValley_Workshop.pptx", help="Output .pptx path")
+    parser.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        help="Output .pptx path (defaults to the input zip filename prefix with .pptx extension)",
+    )
     parser.add_argument(
         "--html",
         default=None,
@@ -1725,14 +2216,14 @@ def main():
     parser.add_argument(
         "--font-size",
         type=float,
-        default=12.5,
-        help="Preferred body text font size in points (default: 12.5)",
+        default=13.5,
+        help="Preferred body text font size in points (default: 13.5)",
     )
     parser.add_argument(
         "--min-font-size",
         type=float,
-        default=10.0,
-        help="Minimum auto-fit body font size in points before splitting a slide (default: 10.0)",
+        default=11.0,
+        help="Minimum auto-fit body font size in points before splitting a slide (default: 11.0)",
     )
     parser.add_argument(
         "--cover-image",
@@ -1745,9 +2236,10 @@ def main():
         help="Capture fresh screenshots of embedded Streamlit iframes for the PPTX via Playwright",
     )
     args = parser.parse_args()
+    output_pptx = args.output if args.output else f"{Path(args.zip_file).stem}.pptx"
     convert_zip_to_pptx_and_html(
         args.zip_file,
-        args.output,
+        output_pptx,
         args.html,
         args.template,
         args.capture_live,
