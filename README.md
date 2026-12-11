@@ -4,7 +4,6 @@ Convert a GitHub.io / MkDocs Markdown `.zip` archive into a styled PowerPoint de
 
 ## Features
 
-- **Deterministic Slide Mapping (1 Page = 1 Slide):** Maps each Markdown page in `mkdocs.yml` (or `docs/`) directly to a slide, scaling body text dynamically between `--font-size` and `--min-font-size` rather than automatically splitting content onto `(Cont.)` slides.
 - **Explicit Slide Breaks & Layout Directives:** Supports HTML comment directives (`<!-- slide-break -->`, `<!-- page-break -->`, `<!-- slide-horizontal -->`) as well as standard horizontal rules (`---`) and LaTeX/HTML page breaks to control slide boundaries and image placement.
 - **Clean PowerPoint Output:** Strips unused `"Click to add..."` / `"Click to edit..."` master placeholders, sizes tables proportionally, and places slide images on the right by default (or top-stacked when `<!-- slide-horizontal -->` is used).
 - **Live HTML Deck:** Generates a matching 16:9 browser presentation with Slide/Scroll view modes, print-ready page breaks, and live interactive Streamlit `<iframe>` dashboards on results slides.
